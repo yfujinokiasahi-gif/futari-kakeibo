@@ -1,0 +1,448 @@
+import {
+  Account,
+  BankPresetKey,
+  MemberRole,
+  ScreenshotAnalysisResult,
+} from '../types/kakeibo';
+import { matchAccountIdFromPreset, parseOcrTextToBankData } from './ocrParser';
+
+export interface PreparedScreenshot {
+  dataUrl: string;
+  base64: string;
+  mimeType: string;
+}
+
+export async function compressScreenshotFile(file: File): Promise<PreparedScreenshot> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('画像の読み込みに失敗しました'));
+    reader.onload = () => {
+      const originalDataUrl = String(reader.result ?? '');
+      const img = new Image();
+      img.onerror = () => {
+        const comma = originalDataUrl.indexOf(',');
+        resolve({
+          dataUrl: originalDataUrl,
+          base64: comma >= 0 ? originalDataUrl.slice(comma + 1) : '',
+          mimeType: file.type || 'image/jpeg',
+        });
+      };
+      img.onload = () => {
+        const maxDim = 1280;
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          const comma = originalDataUrl.indexOf(',');
+          resolve({
+            dataUrl: originalDataUrl,
+            base64: comma >= 0 ? originalDataUrl.slice(comma + 1) : '',
+            mimeType: file.type || 'image/jpeg',
+          });
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        const outMime = 'image/jpeg';
+        const dataUrl = canvas.toDataURL(outMime, 0.88);
+        const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        resolve({ dataUrl, base64, mimeType: outMime });
+      };
+      img.src = originalDataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function analyzeWithDirectGemini(
+  prepared: PreparedScreenshot,
+  accounts: Account[],
+  activeOwner: MemberRole,
+  apiKey: string,
+): Promise<ScreenshotAnalysisResult> {
+  const activeOwnerLabel = activeOwner === 'wife' ? '妻 (wife)' : '夫 (husband)';
+  const accountListText = accounts
+    .filter((a) => a.isActive)
+    .map(
+      (a) =>
+        `- id: "${a.id}", name: "${a.name}", owner: "${a.owner}", type: "${a.type}", presetKey: "${a.presetKey}"`,
+    )
+    .join('\n');
+
+  const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された銀行アプリまたはクレジットカードアプリのスクリーンショットから残高または請求予定額を抽出し、厳密なJSONで返してください。
+
+現在の操作ユーザー: ${activeOwnerLabel}
+登録済み口座一覧:
+${accountListText}
+
+注意:
+- 銀行口座なら recordType="bank_balance"、クレカ請求画面なら recordType="card_bill"。
+- ポイント残高や利用可能枠ではなく、預金残高または今回/次回請求予定額を amount に設定してください。
+- 第四北越銀行は現在の操作ユーザー (${activeOwnerLabel}) 側の口座を優先してください。
+- 候補があれば candidates: [{ amount, label, score }] に最大4件入れてください。
+
+JSON出力形式:
+{
+  "recordType": "bank_balance" | "card_bill",
+  "detectedPreset": "olive_bank" | "olive_card" | "daishi" | "sbi" | "yucho" | "dcard" | "other",
+  "suggestedAccountId": "string",
+  "amount": number | null,
+  "candidates": [{ "amount": number, "label": "string", "score": number }],
+  "dueDate": "YYYY-MM-DD" | null,
+  "billingMonth": "YYYY-MM" | null,
+  "confidence": "high" | "medium" | "low",
+  "summary": "日本語の短い要約",
+  "rawText": "読み取った主要文字"
+}`;
+
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              { text: prompt },
+              {
+                inline_data: {
+                  mime_type: prepared.mimeType,
+                  data: prepared.base64,
+                },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      }),
+    },
+  );
+
+  if (!resp.ok) {
+    throw new Error(`Gemini APIエラー (${resp.status})`);
+  }
+
+  const data = (await resp.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+  const parsed = JSON.parse(rawJson);
+
+  const detectedPreset: BankPresetKey = parsed.detectedPreset ?? 'other';
+  const suggestedAccountId =
+    accounts.some((a) => a.id === parsed.suggestedAccountId)
+      ? parsed.suggestedAccountId
+      : matchAccountIdFromPreset(detectedPreset, accounts, activeOwner);
+
+  return {
+    engine: 'gemini',
+    recordType: parsed.recordType === 'card_bill' ? 'card_bill' : 'bank_balance',
+    detectedPreset,
+    suggestedAccountId,
+    amount: typeof parsed.amount === 'number' ? Math.round(parsed.amount) : null,
+    candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+    dueDate: parsed.dueDate ?? undefined,
+    billingMonth: parsed.billingMonth ?? undefined,
+    confidence: parsed.confidence ?? 'high',
+    rawText: parsed.rawText ?? '',
+    summary: parsed.summary ?? 'Gemini AIで読み取りました',
+  };
+}
+
+async function analyzeWithServerProxy(
+  prepared: PreparedScreenshot,
+  accounts: Account[],
+  activeOwner: MemberRole,
+): Promise<ScreenshotAnalysisResult | null> {
+  try {
+    const resp = await fetch('/api/analyze-screenshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imageBase64: prepared.base64,
+        mimeType: prepared.mimeType,
+        activeOwner,
+        accounts: accounts
+          .filter((a) => a.isActive)
+          .map((a) => ({
+            id: a.id,
+            name: a.name,
+            owner: a.owner,
+            type: a.type,
+            presetKey: a.presetKey,
+          })),
+      }),
+    });
+
+    if (!resp.ok) return null;
+    const parsed = (await resp.json()) as ScreenshotAnalysisResult;
+    if (!parsed || typeof parsed.recordType !== 'string') return null;
+
+    const suggestedAccountId = accounts.some((a) => a.id === parsed.suggestedAccountId)
+      ? parsed.suggestedAccountId
+      : matchAccountIdFromPreset(parsed.detectedPreset, accounts, activeOwner);
+
+    return {
+      ...parsed,
+      engine: 'gemini',
+      suggestedAccountId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function analyzeWithBrowserOcr(
+  prepared: PreparedScreenshot,
+  accounts: Account[],
+  activeOwner: MemberRole,
+  onProgress?: (pct: number, statusText: string) => void,
+): Promise<ScreenshotAnalysisResult> {
+  try {
+    onProgress?.(10, 'OCRエンジンを読み込み中…');
+    const Tesseract = await import('tesseract.js');
+
+    const recognizePromise = Tesseract.recognize(prepared.dataUrl, 'jpn+eng', {
+      logger: (m: { status?: string; progress?: number }) => {
+        if (typeof m.progress === 'number') {
+          const pct = Math.min(95, Math.max(15, Math.round(15 + m.progress * 80)));
+          onProgress?.(pct, '画像を解析中…');
+        }
+      },
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('OCR_TIMEOUT')), 22000),
+    );
+
+    const ocrOutput = await Promise.race([recognizePromise, timeoutPromise]);
+    const rawText = ocrOutput?.data?.text ?? '';
+    onProgress?.(100, '解析完了');
+
+    if (!rawText.trim()) {
+      throw new Error('EMPTY_OCR_TEXT');
+    }
+
+    return parseOcrTextToBankData(rawText, accounts, activeOwner);
+  } catch {
+    const fallbackAccountId =
+      accounts.find((a) => a.isActive && a.owner === activeOwner && a.type === 'bank')?.id ??
+      accounts[0]?.id ??
+      '';
+    return {
+      engine: 'manual',
+      recordType: 'bank_balance',
+      detectedPreset: 'other',
+      suggestedAccountId: fallbackAccountId,
+      amount: null,
+      candidates: [],
+      confidence: 'low',
+      rawText: '',
+      summary: '自動読み取りが利用できないため、右のスクショを見ながら金額を入力してください',
+    };
+  }
+}
+
+export async function analyzeScreenshot(
+  file: File,
+  accounts: Account[],
+  activeOwner: MemberRole,
+  options?: {
+    geminiApiKey?: string;
+    onProgress?: (pct: number, statusText: string) => void;
+  },
+): Promise<{ prepared: PreparedScreenshot; result: ScreenshotAnalysisResult }> {
+  options?.onProgress?.(5, '画像を最適化中…');
+  const prepared = await compressScreenshotFile(file);
+
+  const clientKey =
+    options?.geminiApiKey?.trim() ||
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? ((import.meta.env.VITE_GEMINI_API_KEY as string | undefined) ?? '').trim()
+      : '');
+
+  if (clientKey) {
+    try {
+      options?.onProgress?.(40, 'Gemini AIで解析中…');
+      const aiResult = await analyzeWithDirectGemini(
+        prepared,
+        accounts,
+        activeOwner,
+        clientKey,
+      );
+      options?.onProgress?.(100, 'AI解析完了');
+      return { prepared, result: aiResult };
+    } catch {
+      // Fall through to proxy or local OCR
+    }
+  }
+
+  options?.onProgress?.(25, 'サーバーAIを確認中…');
+  const proxyResult = await analyzeWithServerProxy(prepared, accounts, activeOwner);
+  if (proxyResult) {
+    options?.onProgress?.(100, 'AI解析完了');
+    return { prepared, result: proxyResult };
+  }
+
+  const ocrResult = await analyzeWithBrowserOcr(
+    prepared,
+    accounts,
+    activeOwner,
+    options?.onProgress,
+  );
+  return { prepared, result: ocrResult };
+}
+
+export type SamplePresetId =
+  | 'yucho'
+  | 'dcard'
+  | 'olive_bank'
+  | 'olive_card'
+  | 'daishi'
+  | 'sbi';
+
+interface SamplePresetSpec {
+  id: SamplePresetId;
+  fileName: string;
+  headerBg: string;
+  brandTitle: string;
+  subTitle: string;
+  label: string;
+  amountText: string;
+  extraLines: string[];
+}
+
+const SAMPLE_SPECS: Record<SamplePresetId, SamplePresetSpec> = {
+  yucho: {
+    id: 'yucho',
+    fileName: 'sample-yucho-balance.png',
+    headerBg: '#1E7A55',
+    brandTitle: 'ゆうちょ通帳',
+    subTitle: '通常貯金 口座残高',
+    label: '現在高',
+    amountText: '150,000円',
+    extraLines: ['記号 11230  通常貯金', '更新日 12月5日 19:30'],
+  },
+  dcard: {
+    id: 'dcard',
+    fileName: 'sample-dcard-bill.png',
+    headerBg: '#9B7526',
+    brandTitle: 'dカード GOLD',
+    subTitle: '次回お支払い予定金額',
+    label: 'ご請求予定金額',
+    amountText: '78,200円',
+    extraLines: ['お支払い日：2026年12月10日', '保有dポイント 4,820 pt'],
+  },
+  olive_bank: {
+    id: 'olive_bank',
+    fileName: 'sample-olive-bank.png',
+    headerBg: '#166E4E',
+    brandTitle: '三井住友銀行 Olive',
+    subTitle: '残高別預金',
+    label: '普通預金残高',
+    amountText: '712,500円',
+    extraLines: ['店番号 418', 'Vポイント 1,420 pt'],
+  },
+  olive_card: {
+    id: 'olive_card',
+    fileName: 'sample-olive-card.png',
+    headerBg: '#104F38',
+    brandTitle: 'Vpass Olive クレジットモード',
+    subTitle: '次回お支払い予定',
+    label: 'お支払い予定金額',
+    amountText: '64,300円',
+    extraLines: ['お支払日 2026/12/26', 'ご利用可能枠 1,000,000円'],
+  },
+  daishi: {
+    id: 'daishi',
+    fileName: 'sample-daishi-bank.png',
+    headerBg: '#1E6B7B',
+    brandTitle: '第四北越銀行アプリ',
+    subTitle: '代表口座',
+    label: '普通預金 残高',
+    amountText: '438,000円',
+    extraLines: ['新潟本店営業部', '更新完了'],
+  },
+  sbi: {
+    id: 'sbi',
+    fileName: 'sample-sbi-bank.png',
+    headerBg: '#2B5B84',
+    brandTitle: '住信SBIネット銀行',
+    subTitle: '代表口座 普通預金',
+    label: '口座残高',
+    amountText: '1,285,000円',
+    extraLines: ['スマート認証NEO済', 'SBIハイブリッド預金あり'],
+  },
+};
+
+export async function generateSampleBankScreenshot(
+  preset: SamplePresetId,
+): Promise<File> {
+  const spec = SAMPLE_SPECS[preset];
+  const canvas = document.createElement('canvas');
+  canvas.width = 720;
+  canvas.height = 960;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvasが利用できません');
+  }
+
+  // Clean high-contrast Japanese mobile app screen for reliable OCR
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, 720, 960);
+
+  // Header bar
+  ctx.fillStyle = spec.headerBg;
+  ctx.fillRect(0, 0, 720, 148);
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 40px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillText(spec.brandTitle, 44, 88);
+
+  ctx.font = '24px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.88)';
+  ctx.fillText(spec.subTitle, 44, 128);
+
+  // Card box
+  ctx.fillStyle = '#F7F8FA';
+  ctx.fillRect(36, 196, 648, 360);
+  ctx.strokeStyle = '#DCE2E8';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(36, 196, 648, 360);
+
+  ctx.fillStyle = '#334155';
+  ctx.font = 'bold 34px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillText(spec.label, 72, 276);
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = 'bold 74px "DM Sans", "Noto Sans JP", sans-serif';
+  ctx.fillText(spec.amountText, 72, 396);
+
+  ctx.fillStyle = '#475569';
+  ctx.font = '28px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  spec.extraLines.forEach((line, idx) => {
+    ctx.fillText(line, 72, 476 + idx * 46);
+  });
+
+  // Footer note
+  ctx.fillStyle = '#64748B';
+  ctx.font = '24px "Noto Sans JP", sans-serif';
+  ctx.fillText('サンプルテスト用スクリーンショット（個人情報なし）', 44, 890);
+
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, 'image/png'),
+  );
+  if (!blob) {
+    throw new Error('サンプル画像の生成に失敗しました');
+  }
+  return new File([blob], spec.fileName, { type: 'image/png' });
+}

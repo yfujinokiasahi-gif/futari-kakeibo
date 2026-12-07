@@ -1,0 +1,258 @@
+import { describe, expect, it } from 'vitest';
+import { createBlankHouseholdState, createDemoHouseholdState } from '../data/presets';
+import {
+  buildBalanceHistorySeries,
+  buildYoYComparisonSeries,
+  calculateMonthlyAssetChange,
+  calculateMonthlySummary,
+  calculateWithdrawalSafety,
+  calculateYoYOverview,
+  createFixedCostTransactions,
+  formatPercentSigned,
+  formatYen,
+  getPendingFixedCostsForMonth,
+} from './finance';
+
+describe('finance calculations', () => {
+  it('detects shortfall on ゆうちょ銀行（妻） in demo state without double-counting card fixed costs', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    const safeties = calculateWithdrawalSafety(
+      state.accounts,
+      state.snapshots,
+      state.cardBills,
+      state.fixedCosts,
+      '2026-12-05',
+    );
+
+    const yucho = safeties.find((s) => s.bankAccount.id === 'acc-yucho-wife');
+    expect(yucho).toBeDefined();
+    expect(yucho?.currentBalance).toBe(100000);
+    // dカード GOLD bill is 118400; telecom fixed cost (14200) is on acc-dcard-wife, NOT double-counted!
+    expect(yucho?.scheduledCardTotal).toBe(118400);
+    expect(yucho?.scheduledDirectFixedTotal).toBe(0);
+    expect(yucho?.shortfallAmount).toBe(18400);
+    expect(yucho?.status).toBe('danger');
+
+    // Olive bank has 685000, Olive card bill 74800 + rent 128000 = 202800 (utilities 18500 & subs 4800 are on Olive Card, NOT double-counted!)
+    const olive = safeties.find((s) => s.bankAccount.id === 'acc-olive-bank');
+    expect(olive?.scheduledCardTotal).toBe(74800);
+    expect(olive?.scheduledDirectFixedTotal).toBe(128000);
+    expect(olive?.projectedAfterAll).toBe(685000 - 202800);
+    expect(olive?.status).toBe('safe');
+  });
+
+  it('triggers warning state when remaining balance after withdrawals is under ¥30,000', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    state.snapshots.push({
+      id: 'snap-yucho-warning',
+      accountId: 'acc-yucho-wife',
+      balance: 135000,
+      recordedAt: '2026-12-05T11:00:00.000Z',
+      recordedBy: 'wife',
+      source: 'manual',
+      updatedAt: '2026-12-05T11:00:00.000Z',
+    });
+
+    const safeties = calculateWithdrawalSafety(
+      state.accounts,
+      state.snapshots,
+      state.cardBills,
+      state.fixedCosts,
+      '2026-12-05',
+    );
+    const yucho = safeties.find((s) => s.bankAccount.id === 'acc-yucho-wife');
+    expect(yucho?.projectedAfterAll).toBe(135000 - 118400);
+    expect(yucho?.shortfallAmount).toBe(0);
+    expect(yucho?.status).toBe('warning');
+  });
+
+  it('excludes direct-debit fixed costs whose dayOfMonth already passed', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    // SBI NISA is dayOfMonth=1; on 2026-12-05 it should not be counted as upcoming
+    const safeties = calculateWithdrawalSafety(
+      state.accounts,
+      state.snapshots,
+      state.cardBills,
+      state.fixedCosts,
+      '2026-12-05',
+    );
+    const sbi = safeties.find((s) => s.bankAccount.id === 'acc-sbi-husband');
+    expect(sbi?.scheduledDirectFixedTotal).toBe(0);
+    expect(sbi?.status).toBe('idle');
+  });
+
+  it('builds 6-month balance history series with carry-forward and accurate totals', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    const series = buildBalanceHistorySeries(state.accounts, state.snapshots, 6, fixedNow);
+
+    expect(series).toHaveLength(6);
+    const latest = series[5];
+    expect(latest.month).toBe('2026-12');
+    // 685000 + 368000 + 1240000 = 2293000 (husband), 420000 + 100000 = 520000 (wife)
+    expect(latest.husbandTotal).toBe(2293000);
+    expect(latest.wifeTotal).toBe(520000);
+    expect(latest.total).toBe(2813000);
+
+    const assetChange = calculateMonthlyAssetChange(state.accounts, state.snapshots, fixedNow);
+    expect(assetChange.currentTotal).toBe(2813000);
+    expect(assetChange.previousMonthTotal).toBe(2721000);
+    expect(assetChange.change).toBe(92000);
+  });
+
+  it('registers pending fixed costs idempotently for the month', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+
+    const pendingBefore = getPendingFixedCostsForMonth(
+      state.fixedCosts,
+      state.transactions,
+      '2026-12',
+    );
+    expect(pendingBefore).toHaveLength(3);
+
+    const newTxs = createFixedCostTransactions(
+      state.fixedCosts,
+      state.transactions,
+      '2026-12',
+      'husband',
+      fixedNow,
+    );
+    expect(newTxs).toHaveLength(3);
+
+    const combined = [...state.transactions, ...newTxs];
+    const pendingAfter = getPendingFixedCostsForMonth(state.fixedCosts, combined, '2026-12');
+    expect(pendingAfter).toHaveLength(0);
+
+    // Calling again produces 0 duplicates
+    const duplicateCheck = createFixedCostTransactions(
+      state.fixedCosts,
+      combined,
+      '2026-12',
+      'wife',
+      fixedNow,
+    );
+    expect(duplicateCheck).toHaveLength(0);
+
+    const summary = calculateMonthlySummary(combined, state.budgets, '2026-12');
+    expect(summary.incomeTotal).toBe(525000);
+    expect(summary.expenseTotal).toBe(251500);
+    expect(summary.netCashFlow).toBe(273500);
+  });
+
+  it('tracks shared bank account balances cleanly in sharedTotal and currentTotal', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    state.accounts.push({
+      id: 'acc-shared-bank',
+      name: '夫婦共通貯金口座',
+      shortName: '共通貯金',
+      subtitle: '共通口座',
+      owner: 'shared',
+      type: 'bank',
+      presetKey: 'other',
+      color: '#4A7C59',
+      isActive: true,
+      updatedAt: fixedNow.toISOString(),
+    });
+    state.snapshots.push({
+      id: 'snap-shared-1',
+      accountId: 'acc-shared-bank',
+      balance: 250000,
+      recordedAt: '2026-12-04T10:00:00.000Z',
+      recordedBy: 'husband',
+      source: 'manual',
+      updatedAt: '2026-12-04T10:00:00.000Z',
+    });
+
+    const assetChange = calculateMonthlyAssetChange(state.accounts, state.snapshots, fixedNow);
+    expect(assetChange.sharedTotal).toBe(250000);
+    expect(assetChange.husbandTotal).toBe(2293000);
+    expect(assetChange.wifeTotal).toBe(520000);
+    expect(assetChange.currentTotal).toBe(3063000);
+  });
+
+  it('builds 12-month history series and computes accurate YoY overview on 24-month demo data', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+
+    const series12 = buildBalanceHistorySeries(state.accounts, state.snapshots, 12, fixedNow);
+    expect(series12).toHaveLength(12);
+    expect(series12[0].month).toBe('2026-01');
+    expect(series12[0].label).toBe('26/1月');
+    expect(series12[11].month).toBe('2026-12');
+    expect(series12[11].total).toBe(2813000);
+
+    const yoy = calculateYoYOverview(state.accounts, state.snapshots, fixedNow);
+    expect(yoy.currentTotal).toBe(2813000);
+    expect(yoy.lastYearTotal).toBe(2188000);
+    expect(yoy.diff).toBe(625000);
+    expect(yoy.diffPct).toBe(28.6);
+    expect(formatPercentSigned(yoy.diffPct)).toBe('+28.6%');
+
+    const yucho = yoy.accounts.find((a) => a.account.id === 'acc-yucho-wife');
+    expect(yucho?.currentBalance).toBe(100000);
+    expect(yucho?.lastYearBalance).toBe(158000);
+    expect(yucho?.diff).toBe(-58000);
+    expect(yucho?.diffPct).toBe(-36.7);
+    expect(formatPercentSigned(yucho?.diffPct ?? null)).toBe('-36.7%');
+
+    const yoySeriesTotal = buildYoYComparisonSeries(
+      state.accounts,
+      state.snapshots,
+      12,
+      'total',
+      fixedNow,
+    );
+    expect(yoySeriesTotal).toHaveLength(12);
+    expect(yoySeriesTotal[11].currentYear).toBe(2813000);
+    expect(yoySeriesTotal[11].previousYear).toBe(2188000);
+    expect(yoySeriesTotal[11].diff).toBe(625000);
+
+    const yoySeriesOlive = buildYoYComparisonSeries(
+      state.accounts,
+      state.snapshots,
+      12,
+      'acc-olive-bank',
+      fixedNow,
+    );
+    expect(yoySeriesOlive[11].currentYear).toBe(685000);
+    expect(yoySeriesOlive[11].previousYear).toBe(495000);
+    expect(yoySeriesOlive[11].diff).toBe(190000);
+    expect(yoySeriesOlive[11].diffPct).toBe(38.4);
+  });
+
+  it('returns null for YoY previous year metrics when no snapshot existed 12 months ago', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const blank = createBlankHouseholdState(fixedNow);
+    blank.snapshots.push({
+      id: 'snap-recent-only',
+      accountId: 'acc-olive-bank',
+      balance: 500000,
+      recordedAt: '2026-10-15T10:00:00.000Z',
+      recordedBy: 'husband',
+      source: 'manual',
+      updatedAt: '2026-10-15T10:00:00.000Z',
+    });
+
+    const yoy = calculateYoYOverview(blank.accounts, blank.snapshots, fixedNow);
+    expect(yoy.currentTotal).toBe(500000);
+    expect(yoy.lastYearTotal).toBeNull();
+    expect(yoy.diff).toBeNull();
+    expect(yoy.diffPct).toBeNull();
+    expect(formatPercentSigned(yoy.diffPct)).toBe('—');
+
+    const series = buildYoYComparisonSeries(blank.accounts, blank.snapshots, 12, 'total', fixedNow);
+    expect(series.every((p) => p.previousYear === null)).toBe(true);
+    expect(series[11].currentYear).toBe(500000);
+  });
+
+  it('formats Japanese yen cleanly', () => {
+    expect(formatYen(150000)).toBe('¥150,000');
+    expect(formatYen(-18400)).toBe('-¥18,400');
+    expect(formatYen(93000, { showSign: true })).toBe('+¥93,000');
+  });
+});

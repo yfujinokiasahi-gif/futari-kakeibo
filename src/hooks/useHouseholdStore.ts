@@ -1,0 +1,797 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createBlankHouseholdState, createDemoHouseholdState } from '../data/presets';
+import { createFixedCostTransactions, getCurrentMonth } from '../lib/finance';
+import {
+  loadHouseholdState,
+  loadLocalPreferences,
+  mergeHouseholdStates,
+  parseImportedHouseholdJson,
+  saveHouseholdState,
+  saveLocalPreferences,
+} from '../lib/storage';
+import {
+  createHouseholdRoom,
+  isSyncConfigured,
+  pullStateFromCloud,
+  pushStateToCloud,
+  RealtimeSubscription,
+  subscribeHouseholdRealtime,
+} from '../lib/sync';
+import {
+  Account,
+  BalanceSnapshot,
+  CardBill,
+  CategoryId,
+  FixedCostTemplate,
+  HouseholdState,
+  InputSource,
+  LocalPreferences,
+  MemberRole,
+  Owner,
+  SyncConfig,
+  SyncStatus,
+  Transaction,
+} from '../types/kakeibo';
+
+function makeId(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}-${Date.now().toString(36)}-${rand}`;
+}
+
+export interface BatchScreenshotInputItem {
+  recordType: 'bank_balance' | 'card_bill';
+  accountId: string;
+  amount: number;
+  source: InputSource;
+  dueDate?: string;
+  billingMonth?: string;
+  note?: string;
+}
+
+export interface ToastMessage {
+  id: string;
+  tone: 'success' | 'info' | 'warning' | 'error';
+  message: string;
+}
+
+export function useHouseholdStore() {
+  const [state, setState] = useState<HouseholdState>(() => loadHouseholdState());
+  const [prefs, setPrefs] = useState<LocalPreferences>(() => loadLocalPreferences());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => {
+    const initial = loadLocalPreferences();
+    if (!isSyncConfigured(initial.syncConfig)) return 'local_only';
+    return typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'connecting';
+  });
+  const [syncError, setSyncError] = useState<string>('');
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const senderIdRef = useRef<string>(makeId('device'));
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const realtimeRef = useRef<RealtimeSubscription | null>(null);
+  const pushTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (message: string, tone: ToastMessage['tone'] = 'success') => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setToast({ id: makeId('toast'), tone, message });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+      }, 3600);
+    },
+    [],
+  );
+
+  // Persist household state locally on every change
+  useEffect(() => {
+    saveHouseholdState(state);
+  }, [state]);
+
+  // Persist local preferences on every change
+  useEffect(() => {
+    saveLocalPreferences(prefs);
+  }, [prefs]);
+
+  const updateSyncMeta = useCallback((version: number) => {
+    setPrefs((prev) => ({
+      ...prev,
+      syncConfig: {
+        ...prev.syncConfig,
+        lastVersion: version,
+        lastSyncedAt: new Date().toISOString(),
+      },
+    }));
+  }, []);
+
+  const pullAndMergeNow = useCallback(
+    async (silent = false) => {
+      const cfg = prefsRef.current.syncConfig;
+      if (!isSyncConfigured(cfg)) {
+        setSyncStatus('local_only');
+        return;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncStatus('offline');
+        return;
+      }
+      try {
+        setSyncStatus('syncing');
+        const { state: remoteState, version } = await pullStateFromCloud(cfg);
+        const merged = mergeHouseholdStates(stateRef.current, remoteState);
+        setState(merged);
+        updateSyncMeta(version);
+        setSyncStatus('synced');
+        setSyncError('');
+        if (!silent) showToast('パートナーの最新データを同期しました', 'info');
+      } catch (err) {
+        setSyncStatus('error');
+        const msg = err instanceof Error ? err.message : '同期エラー';
+        setSyncError(msg);
+        if (!silent) showToast(msg, 'error');
+      }
+    },
+    [showToast, updateSyncMeta],
+  );
+
+  const pushLatestToCloud = useCallback(
+    async (nextState: HouseholdState) => {
+      const cfg = prefsRef.current.syncConfig;
+      if (!isSyncConfigured(cfg)) return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setSyncStatus('offline');
+        return;
+      }
+      try {
+        setSyncStatus('syncing');
+        const res = await pushStateToCloud(cfg, nextState, cfg.lastVersion);
+        if (res.state !== nextState) {
+          setState(mergeHouseholdStates(nextState, res.state));
+        }
+        updateSyncMeta(res.version);
+        setSyncStatus('synced');
+        setSyncError('');
+        await realtimeRef.current?.broadcastUpdate(res.version);
+      } catch (err) {
+        setSyncStatus('error');
+        setSyncError(err instanceof Error ? err.message : 'クラウド保存エラー');
+      }
+    },
+    [updateSyncMeta],
+  );
+
+  const scheduleCloudPush = useCallback(
+    (nextState: HouseholdState) => {
+      if (!isSyncConfigured(prefsRef.current.syncConfig)) return;
+      if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = window.setTimeout(() => {
+        void pushLatestToCloud(nextState);
+      }, 450);
+    },
+    [pushLatestToCloud],
+  );
+
+  // Manage Realtime subscription & online recovery
+  useEffect(() => {
+    const cfg = prefs.syncConfig;
+    if (!isSyncConfigured(cfg)) {
+      setSyncStatus('local_only');
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      await pullAndMergeNow(true);
+      if (cancelled) return;
+      const sub = await subscribeHouseholdRealtime(cfg, senderIdRef.current, () => {
+        void pullAndMergeNow(false);
+      });
+      if (cancelled) {
+        sub.unsubscribe();
+        return;
+      }
+      realtimeRef.current = sub;
+    })();
+
+    const onOnline = () => {
+      void pullAndMergeNow(true).then(() => pushLatestToCloud(stateRef.current));
+    };
+    const onOffline = () => setSyncStatus('offline');
+
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
+    return () => {
+      cancelled = true;
+      realtimeRef.current?.unsubscribe();
+      realtimeRef.current = null;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, [
+    prefs.syncConfig.supabaseUrl,
+    prefs.syncConfig.supabaseAnonKey,
+    prefs.syncConfig.syncCode,
+    prefs.syncConfig.passcode,
+    pullAndMergeNow,
+    pushLatestToCloud,
+  ]);
+
+  const commitState = useCallback(
+    (updater: (prev: HouseholdState) => HouseholdState) => {
+      setState((prev) => {
+        const next = updater(prev);
+        const withTs: HouseholdState = {
+          ...next,
+          updatedAt: new Date().toISOString(),
+        };
+        scheduleCloudPush(withTs);
+        return withTs;
+      });
+    },
+    [scheduleCloudPush],
+  );
+
+  // Preferences setters
+  const setActiveMember = useCallback((member: MemberRole) => {
+    setPrefs((prev) => ({ ...prev, activeMember: member }));
+  }, []);
+
+  const setGeminiApiKey = useCallback(
+    (geminiApiKey: string) => {
+      setPrefs((prev) => ({ ...prev, geminiApiKey: geminiApiKey.trim() }));
+      showToast('Gemini AIキーをこの端末に保存しました');
+    },
+    [showToast],
+  );
+
+  const createSyncRoom = useCallback(
+    async (syncConfig: SyncConfig) => {
+      setSyncStatus('connecting');
+      const result = await createHouseholdRoom(syncConfig, stateRef.current);
+      setPrefs((prev) => ({
+        ...prev,
+        syncConfig: {
+          ...syncConfig,
+          syncCode: syncConfig.syncCode.toUpperCase().trim(),
+          lastVersion: result.version,
+          lastSyncedAt: new Date().toISOString(),
+        },
+      }));
+      setSyncStatus('synced');
+      setSyncError('');
+      showToast(`世帯ルーム「${syncConfig.syncCode.toUpperCase().trim()}」を作成しました`);
+    },
+    [showToast],
+  );
+
+  const joinSyncRoom = useCallback(
+    async (syncConfig: SyncConfig, preferRemote = true) => {
+      setSyncStatus('connecting');
+      const { state: remoteState, version } = await pullStateFromCloud(syncConfig);
+      const nextState = preferRemote
+        ? remoteState
+        : mergeHouseholdStates(stateRef.current, remoteState);
+      stateRef.current = nextState;
+      setState(nextState);
+      const updatedCfg: SyncConfig = {
+        ...syncConfig,
+        syncCode: syncConfig.syncCode.toUpperCase().trim(),
+        lastVersion: version,
+        lastSyncedAt: new Date().toISOString(),
+      };
+      setPrefs((prev) => ({ ...prev, syncConfig: updatedCfg }));
+      if (!preferRemote) {
+        const pushed = await pushStateToCloud(updatedCfg, nextState, version);
+        setPrefs((prev) => ({
+          ...prev,
+          syncConfig: {
+            ...updatedCfg,
+            lastVersion: pushed.version,
+            lastSyncedAt: new Date().toISOString(),
+          },
+        }));
+      }
+      setSyncStatus('synced');
+      setSyncError('');
+      showToast('パートナーの世帯ルームに参加しました');
+    },
+    [showToast],
+  );
+
+  const disconnectSync = useCallback(() => {
+    realtimeRef.current?.unsubscribe();
+    realtimeRef.current = null;
+    setPrefs((prev) => ({
+      ...prev,
+      syncConfig: {
+        ...prev.syncConfig,
+        syncCode: '',
+        passcode: '',
+        lastVersion: undefined,
+        lastSyncedAt: undefined,
+      },
+    }));
+    setSyncStatus('local_only');
+    setSyncError('');
+    showToast('クラウド同期を解除しました（端末データは保持されます）', 'info');
+  }, [showToast]);
+
+  // Domain mutations
+  const recordBalanceSnapshot = useCallback(
+    (input: {
+      accountId: string;
+      balance: number;
+      source: InputSource;
+      recordedAt?: string;
+      note?: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const snap: BalanceSnapshot = {
+        id: makeId('snap'),
+        accountId: input.accountId,
+        balance: Math.max(0, Math.round(input.balance)),
+        recordedAt: input.recordedAt ?? nowIso,
+        recordedBy: prefsRef.current.activeMember,
+        source: input.source,
+        note: input.note,
+        updatedAt: nowIso,
+      };
+      commitState((prev) => ({
+        ...prev,
+        snapshots: [...prev.snapshots, snap],
+      }));
+      showToast('口座残高を更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const deleteSnapshot = useCallback(
+    (snapshotId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        snapshots: prev.snapshots.filter((s) => s.id !== snapshotId),
+        deletedIds: { ...prev.deletedIds, [snapshotId]: nowIso },
+      }));
+      showToast('残高履歴を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
+  const upsertCardBill = useCallback(
+    (input: {
+      id?: string;
+      accountId: string;
+      amount: number;
+      dueDate: string;
+      billingMonth?: string;
+      source: InputSource;
+      note?: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const billingMonth = input.billingMonth || input.dueDate.slice(0, 7);
+      commitState((prev) => {
+        const existing = prev.cardBills.find(
+          (b) =>
+            (input.id && b.id === input.id) ||
+            (b.accountId === input.accountId &&
+              b.billingMonth === billingMonth &&
+              b.status === 'scheduled'),
+        );
+        if (existing) {
+          return {
+            ...prev,
+            cardBills: prev.cardBills.map((b) =>
+              b.id === existing.id
+                ? {
+                    ...b,
+                    amount: Math.max(0, Math.round(input.amount)),
+                    dueDate: input.dueDate,
+                    billingMonth,
+                    recordedBy: prefsRef.current.activeMember,
+                    source: input.source,
+                    note: input.note ?? b.note,
+                    updatedAt: nowIso,
+                  }
+                : b,
+            ),
+          };
+        }
+        const created: CardBill = {
+          id: makeId('bill'),
+          accountId: input.accountId,
+          billingMonth,
+          amount: Math.max(0, Math.round(input.amount)),
+          dueDate: input.dueDate,
+          status: 'scheduled',
+          recordedBy: prefsRef.current.activeMember,
+          source: input.source,
+          note: input.note,
+          updatedAt: nowIso,
+        };
+        return {
+          ...prev,
+          cardBills: [...prev.cardBills, created],
+        };
+      });
+      showToast('カード引き落とし予定額を登録しました');
+    },
+    [commitState, showToast],
+  );
+
+  const markCardBillPaid = useCallback(
+    (billId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        cardBills: prev.cardBills.map((b) =>
+          b.id === billId ? { ...b, status: 'paid', updatedAt: nowIso } : b,
+        ),
+      }));
+      showToast('引き落とし済みに更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const deleteCardBill = useCallback(
+    (billId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        cardBills: prev.cardBills.filter((b) => b.id !== billId),
+        deletedIds: { ...prev.deletedIds, [billId]: nowIso },
+      }));
+      showToast('請求予定を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
+  const applyBatchScreenshotResults = useCallback(
+    (items: BatchScreenshotInputItem[]) => {
+      if (items.length === 0) return;
+      const nowIso = new Date().toISOString();
+      const recordedBy = prefsRef.current.activeMember;
+
+      commitState((prev) => {
+        let nextSnapshots = [...prev.snapshots];
+        let nextBills = [...prev.cardBills];
+
+        for (const item of items) {
+          const cleanAmount = Math.max(0, Math.round(item.amount));
+          if (item.recordType === 'bank_balance') {
+            nextSnapshots.push({
+              id: makeId('snap'),
+              accountId: item.accountId,
+              balance: cleanAmount,
+              recordedAt: nowIso,
+              recordedBy,
+              source: item.source,
+              note: item.note ?? 'スクリーンショットより登録',
+              updatedAt: nowIso,
+            });
+          } else {
+            const cardAcc = prev.accounts.find((a) => a.id === item.accountId);
+            const fallbackDay = cardAcc?.paymentDay ?? 10;
+            const now = new Date();
+            const offset = now.getDate() <= fallbackDay ? 0 : 1;
+            const d = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+            const last = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+            const safeDay = Math.min(fallbackDay, last);
+            const defaultDue = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
+            const dueDate = item.dueDate || defaultDue;
+            const billingMonth = item.billingMonth || dueDate.slice(0, 7);
+
+            const existingIdx = nextBills.findIndex(
+              (b) =>
+                b.accountId === item.accountId &&
+                b.billingMonth === billingMonth &&
+                b.status === 'scheduled',
+            );
+            if (existingIdx >= 0) {
+              nextBills[existingIdx] = {
+                ...nextBills[existingIdx],
+                amount: cleanAmount,
+                dueDate,
+                recordedBy,
+                source: item.source,
+                note: item.note ?? 'スクリーンショットより更新',
+                updatedAt: nowIso,
+              };
+            } else {
+              nextBills.push({
+                id: makeId('bill'),
+                accountId: item.accountId,
+                billingMonth,
+                amount: cleanAmount,
+                dueDate,
+                status: 'scheduled',
+                recordedBy,
+                source: item.source,
+                note: item.note ?? 'スクリーンショットより登録',
+                updatedAt: nowIso,
+              });
+            }
+          }
+        }
+
+        return {
+          ...prev,
+          snapshots: nextSnapshots,
+          cardBills: nextBills,
+        };
+      });
+
+      showToast(`${items.length}件のスクショ内容を反映しました`);
+    },
+    [commitState, showToast],
+  );
+
+  const addFixedCost = useCallback(
+    (input: Omit<FixedCostTemplate, 'id' | 'updatedAt'>) => {
+      const nowIso = new Date().toISOString();
+      const fc: FixedCostTemplate = {
+        ...input,
+        id: makeId('fc'),
+        amount: Math.max(0, Math.round(input.amount)),
+        updatedAt: nowIso,
+      };
+      commitState((prev) => ({
+        ...prev,
+        fixedCosts: [...prev.fixedCosts, fc],
+      }));
+      showToast('固定費テンプレートを追加しました');
+    },
+    [commitState, showToast],
+  );
+
+  const updateFixedCost = useCallback(
+    (id: string, patch: Partial<FixedCostTemplate>) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        fixedCosts: prev.fixedCosts.map((fc) =>
+          fc.id === id ? { ...fc, ...patch, updatedAt: nowIso } : fc,
+        ),
+      }));
+    },
+    [commitState],
+  );
+
+  const deleteFixedCost = useCallback(
+    (id: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        fixedCosts: prev.fixedCosts.filter((fc) => fc.id !== id),
+        deletedIds: { ...prev.deletedIds, [id]: nowIso },
+      }));
+      showToast('固定費を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
+  const applyMonthlyFixedCosts = useCallback(
+    (month = getCurrentMonth()) => {
+      const previewTxs = createFixedCostTransactions(
+        stateRef.current.fixedCosts,
+        stateRef.current.transactions,
+        month,
+        prefsRef.current.activeMember,
+      );
+      if (previewTxs.length === 0) {
+        showToast('今月の固定費はすべて登録済みです', 'info');
+        return;
+      }
+      commitState((prev) => {
+        const newTxs = createFixedCostTransactions(
+          prev.fixedCosts,
+          prev.transactions,
+          month,
+          prefsRef.current.activeMember,
+        );
+        if (newTxs.length === 0) return prev;
+        return {
+          ...prev,
+          transactions: [...prev.transactions, ...newTxs],
+        };
+      });
+      showToast(`${previewTxs.length}件の固定費を今月の支出に登録しました`);
+    },
+    [commitState, showToast],
+  );
+
+  const addTransaction = useCallback(
+    (input: {
+      type: 'expense' | 'income';
+      title: string;
+      amount: number;
+      date: string;
+      categoryId: CategoryId;
+      owner: Owner;
+      accountId?: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const tx: Transaction = {
+        id: makeId('tx'),
+        ...input,
+        amount: Math.max(0, Math.round(input.amount)),
+        createdBy: prefsRef.current.activeMember,
+        updatedAt: nowIso,
+      };
+      commitState((prev) => ({
+        ...prev,
+        transactions: [...prev.transactions, tx],
+      }));
+      showToast(input.type === 'income' ? '収入を記録しました' : '支出を記録しました');
+    },
+    [commitState, showToast],
+  );
+
+  const deleteTransaction = useCallback(
+    (txId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        transactions: prev.transactions.filter((t) => t.id !== txId),
+        deletedIds: { ...prev.deletedIds, [txId]: nowIso },
+      }));
+      showToast('明細を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
+  const updateBudget = useCallback(
+    (categoryId: CategoryId, limit: number) => {
+      const nowIso = new Date().toISOString();
+      const cleanLimit = Math.max(0, Math.round(limit));
+      commitState((prev) => {
+        const exists = prev.budgets.some((b) => b.categoryId === categoryId);
+        const budgets = exists
+          ? prev.budgets.map((b) =>
+              b.categoryId === categoryId
+                ? { ...b, limit: cleanLimit, updatedAt: nowIso }
+                : b,
+            )
+          : [...prev.budgets, { categoryId, limit: cleanLimit, updatedAt: nowIso }];
+        return { ...prev, budgets };
+      });
+      showToast('カテゴリ予算を更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const updateAccount = useCallback(
+    (accountId: string, patch: Partial<Account>) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        accounts: prev.accounts.map((a) =>
+          a.id === accountId ? { ...a, ...patch, updatedAt: nowIso } : a,
+        ),
+      }));
+      showToast('口座設定を更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const addAccount = useCallback(
+    (input: {
+      name: string;
+      shortName: string;
+      subtitle: string;
+      owner: Owner;
+      type: 'bank' | 'credit_card';
+      withdrawalAccountId?: string;
+      paymentDay?: number;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const acc: Account = {
+        id: makeId('acc'),
+        name: input.name.trim(),
+        shortName: input.shortName.trim() || input.name.trim().slice(0, 10),
+        subtitle: input.subtitle.trim() || (input.type === 'bank' ? '銀行口座' : 'クレジットカード'),
+        owner: input.owner,
+        type: input.type,
+        presetKey: 'other',
+        color:
+          input.owner === 'husband'
+            ? '#1E6B7B'
+            : input.owner === 'wife'
+              ? '#C45D3E'
+              : '#4A7C59',
+        withdrawalAccountId: input.withdrawalAccountId,
+        paymentDay: input.paymentDay,
+        isActive: true,
+        updatedAt: nowIso,
+      };
+      commitState((prev) => ({
+        ...prev,
+        accounts: [...prev.accounts, acc],
+      }));
+      showToast(`「${acc.name}」を追加しました`);
+    },
+    [commitState, showToast],
+  );
+
+  const updateCoupleNames = useCallback(
+    (husband: string, wife: string) => {
+      commitState((prev) => ({
+        ...prev,
+        coupleNames: {
+          husband: husband.trim() || '私',
+          wife: wife.trim() || '妻',
+        },
+      }));
+      showToast('表示名を保存しました');
+    },
+    [commitState, showToast],
+  );
+
+  const resetToDemo = useCallback(() => {
+    const demo = createDemoHouseholdState();
+    commitState(() => demo);
+    showToast('サンプルデータに戻しました', 'info');
+  }, [commitState, showToast]);
+
+  const resetToBlank = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    commitState((prev) => {
+      const blank = createBlankHouseholdState();
+      const tombstones: Record<string, string> = { ...(prev.deletedIds ?? {}) };
+      for (const s of prev.snapshots) tombstones[s.id] = nowIso;
+      for (const b of prev.cardBills) tombstones[b.id] = nowIso;
+      for (const f of prev.fixedCosts) tombstones[f.id] = nowIso;
+      for (const t of prev.transactions) tombstones[t.id] = nowIso;
+      return { ...blank, deletedIds: tombstones };
+    });
+    showToast('残高・明細をクリアして新しく開始しました', 'info');
+  }, [commitState, showToast]);
+
+  const importJsonState = useCallback(
+    (jsonText: string) => {
+      const parsed = parseImportedHouseholdJson(jsonText);
+      commitState(() => parsed);
+      showToast('バックアップデータを復元しました');
+    },
+    [commitState, showToast],
+  );
+
+  return {
+    state,
+    prefs,
+    syncStatus,
+    syncError,
+    toast,
+    dismissToast: () => setToast(null),
+    setActiveMember,
+    setGeminiApiKey,
+    createSyncRoom,
+    joinSyncRoom,
+    disconnectSync,
+    pullAndMergeNow,
+    pushNow: () => pushLatestToCloud(stateRef.current),
+    recordBalanceSnapshot,
+    deleteSnapshot,
+    upsertCardBill,
+    markCardBillPaid,
+    deleteCardBill,
+    applyBatchScreenshotResults,
+    addFixedCost,
+    updateFixedCost,
+    deleteFixedCost,
+    applyMonthlyFixedCosts,
+    addTransaction,
+    deleteTransaction,
+    updateBudget,
+    updateAccount,
+    addAccount,
+    updateCoupleNames,
+    resetToDemo,
+    resetToBlank,
+    importJsonState,
+    showToast,
+  };
+}

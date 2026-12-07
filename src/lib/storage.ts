@@ -1,0 +1,212 @@
+import { createDemoHouseholdState } from '../data/presets';
+import { HouseholdState, LocalPreferences } from '../types/kakeibo';
+
+const HOUSEHOLD_STORAGE_KEY = 'futari_kakeibo_state_v1';
+const PREFS_STORAGE_KEY = 'futari_kakeibo_prefs_v1';
+
+export function getDefaultLocalPreferences(): LocalPreferences {
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_SUPABASE_URL as string | undefined) ?? ''
+      : '';
+  const envKey =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) ?? ''
+      : '';
+
+  return {
+    activeMember: 'husband',
+    geminiApiKey: '',
+    syncConfig: {
+      supabaseUrl: envUrl,
+      supabaseAnonKey: envKey,
+      syncCode: '',
+      passcode: '',
+    },
+  };
+}
+
+export function loadLocalPreferences(): LocalPreferences {
+  const defaults = getDefaultLocalPreferences();
+  if (typeof window === 'undefined' || !window.localStorage) return defaults;
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<LocalPreferences>;
+    return {
+      activeMember: parsed.activeMember === 'wife' ? 'wife' : 'husband',
+      geminiApiKey: typeof parsed.geminiApiKey === 'string' ? parsed.geminiApiKey : '',
+      syncConfig: {
+        supabaseUrl: parsed.syncConfig?.supabaseUrl || defaults.syncConfig.supabaseUrl,
+        supabaseAnonKey:
+          parsed.syncConfig?.supabaseAnonKey || defaults.syncConfig.supabaseAnonKey,
+        syncCode: parsed.syncConfig?.syncCode || '',
+        passcode: parsed.syncConfig?.passcode || '',
+        lastSyncedAt: parsed.syncConfig?.lastSyncedAt,
+        lastVersion: parsed.syncConfig?.lastVersion,
+      },
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveLocalPreferences(prefs: LocalPreferences): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadHouseholdState(): HouseholdState {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return createDemoHouseholdState();
+  }
+  try {
+    const raw = window.localStorage.getItem(HOUSEHOLD_STORAGE_KEY);
+    if (!raw) {
+      const demo = createDemoHouseholdState();
+      saveHouseholdState(demo);
+      return demo;
+    }
+    const parsed = JSON.parse(raw) as HouseholdState;
+    if (!isValidHouseholdState(parsed)) {
+      return createDemoHouseholdState();
+    }
+    return {
+      ...parsed,
+      deletedIds: parsed.deletedIds ?? {},
+    };
+  } catch {
+    return createDemoHouseholdState();
+  }
+}
+
+export function saveHouseholdState(state: HouseholdState): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(HOUSEHOLD_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function isValidHouseholdState(obj: unknown): obj is HouseholdState {
+  if (!obj || typeof obj !== 'object') return false;
+  const candidate = obj as Partial<HouseholdState>;
+  return (
+    Boolean(candidate.coupleNames) &&
+    Array.isArray(candidate.accounts) &&
+    Array.isArray(candidate.snapshots) &&
+    Array.isArray(candidate.cardBills) &&
+    Array.isArray(candidate.fixedCosts) &&
+    Array.isArray(candidate.transactions) &&
+    Array.isArray(candidate.budgets)
+  );
+}
+
+function isoTime(iso: string | undefined): number {
+  if (!iso) return 0;
+  const t = new Date(iso).getTime();
+  return Number.isNaN(t) ? 0 : t;
+}
+
+interface TimestampedEntity {
+  id: string;
+  updatedAt?: string;
+}
+
+function mergeEntityList<T extends TimestampedEntity>(
+  localList: T[],
+  remoteList: T[],
+  deletedIds: Record<string, string>,
+): T[] {
+  const byId = new Map<string, T>();
+
+  const consider = (item: T) => {
+    const deletedAt = isoTime(deletedIds[item.id]);
+    const itemAt = isoTime(item.updatedAt);
+    if (deletedAt > 0 && deletedAt >= itemAt) {
+      return;
+    }
+    const existing = byId.get(item.id);
+    if (!existing || itemAt >= isoTime(existing.updatedAt)) {
+      byId.set(item.id, item);
+    }
+  };
+
+  localList.forEach(consider);
+  remoteList.forEach(consider);
+
+  return Array.from(byId.values());
+}
+
+/**
+ * Conflict-free entity-level merge between local and remote household states.
+ * Preserves concurrent additions/edits from husband and wife and respects tombstones.
+ */
+export function mergeHouseholdStates(
+  local: HouseholdState,
+  remote: HouseholdState,
+): HouseholdState {
+  // Merge tombstones taking the latest deletion timestamp
+  const deletedIds: Record<string, string> = { ...(local.deletedIds ?? {}) };
+  for (const [id, ts] of Object.entries(remote.deletedIds ?? {})) {
+    if (!deletedIds[id] || isoTime(ts) > isoTime(deletedIds[id])) {
+      deletedIds[id] = ts;
+    }
+  }
+
+  const localUpdated = isoTime(local.updatedAt);
+  const remoteUpdated = isoTime(remote.updatedAt);
+  const newerIsRemote = remoteUpdated >= localUpdated;
+
+  const budgetsMap = new Map<string, HouseholdState['budgets'][number]>();
+  for (const b of [...local.budgets, ...remote.budgets]) {
+    const existing = budgetsMap.get(b.categoryId);
+    if (!existing || isoTime(b.updatedAt) >= isoTime(existing.updatedAt)) {
+      budgetsMap.set(b.categoryId, b);
+    }
+  }
+
+  return {
+    coupleNames: newerIsRemote ? remote.coupleNames : local.coupleNames,
+    accounts: mergeEntityList(local.accounts, remote.accounts, deletedIds),
+    snapshots: mergeEntityList(local.snapshots, remote.snapshots, deletedIds),
+    cardBills: mergeEntityList(local.cardBills, remote.cardBills, deletedIds),
+    fixedCosts: mergeEntityList(local.fixedCosts, remote.fixedCosts, deletedIds),
+    transactions: mergeEntityList(local.transactions, remote.transactions, deletedIds),
+    budgets: Array.from(budgetsMap.values()),
+    deletedIds,
+    updatedAt: new Date(Math.max(localUpdated, remoteUpdated, Date.now())).toISOString(),
+  };
+}
+
+export function exportHouseholdJson(state: HouseholdState): string {
+  return JSON.stringify(
+    {
+      app: 'futari-kakeibo',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      state,
+    },
+    null,
+    2,
+  );
+}
+
+export function parseImportedHouseholdJson(jsonText: string): HouseholdState {
+  const parsed = JSON.parse(jsonText) as unknown;
+  if (parsed && typeof parsed === 'object' && 'state' in parsed) {
+    const wrapped = parsed as { state: unknown };
+    if (isValidHouseholdState(wrapped.state)) {
+      return { ...wrapped.state, deletedIds: wrapped.state.deletedIds ?? {} };
+    }
+  }
+  if (isValidHouseholdState(parsed)) {
+    return { ...parsed, deletedIds: parsed.deletedIds ?? {} };
+  }
+  throw new Error('家計簿データの形式が正しくありません。');
+}
