@@ -200,13 +200,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
 
         <div className="hero-split-bar" aria-hidden="true">
-          <div className="hero-split-husband" style={{ width: `${husbandPct}%` }} />
-          <div className="hero-split-wife" style={{ width: `${wifePct}%` }} />
-          {includedSharedCount > 0 && (
-            <div style={{ width: `${sharedPct}%`, background: '#88C49B', height: '100%' }} />
-          )}
-          {invPct > 0 && (
-            <div style={{ width: `${invPct}%`, background: '#9B8CE8', height: '100%' }} />
+          {grandTotal === 0 ? (
+            <div style={{ width: '100%', background: 'rgba(255,255,255,0.22)', height: '100%' }} />
+          ) : (
+            <>
+              <div className="hero-split-husband" style={{ width: `${husbandPct}%` }} />
+              <div className="hero-split-wife" style={{ width: `${wifePct}%` }} />
+              {includedSharedCount > 0 && (
+                <div style={{ width: `${sharedPct}%`, background: '#88C49B', height: '100%' }} />
+              )}
+              {invPct > 0 && (
+                <div style={{ width: `${invPct}%`, background: '#9B8CE8', height: '100%' }} />
+              )}
+            </>
           )}
         </div>
 
@@ -310,6 +316,35 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           ))}
         </section>
+      ) : state.snapshots.length === 0 &&
+        state.cardBills.length === 0 &&
+        state.fixedCosts.length === 0 ? (
+        <section
+          id="onboarding-empty-panel"
+          className="alert-panel"
+          style={{
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--bg-subtle)',
+          }}
+          aria-label="はじめの登録案内"
+        >
+          <div className="alert-row">
+            <div className="alert-title" style={{ color: 'var(--ink-heading)' }}>
+              <PlusCircle size={18} />
+              <span>
+                口座の残高やカード請求を登録すると、引き落とし前の残高不足チェックが自動で表示されます
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => onOpenScreenshot()}
+            >
+              <Camera size={13} />
+              スクショ・メールで登録
+            </button>
+          </div>
+        </section>
       ) : (
         <section id="withdrawal-safe-panel" className="alert-panel safe" aria-label="引き落とし安全確認">
           <div className="alert-row">
@@ -383,6 +418,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
             iDeCo: {formatYen(idecoValue)}
           </span>
         </div>
+
+        {activeInvestments.length === 0 && (
+          <p style={{ fontSize: 12, color: 'var(--ink-secondary)', margin: '10px 0 0' }}>
+            まだSBI証券の銘柄が登録されていません。「銘柄管理・詳細」から個別株・NISA・iDeCoを追加できます。
+          </p>
+        )}
       </section>
 
       {/* 3. Bank Accounts Overview */}

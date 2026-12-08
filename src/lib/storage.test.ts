@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createDemoHouseholdState } from '../data/presets';
+import { createBlankHouseholdState, createDemoHouseholdState } from '../data/presets';
 import {
   exportHouseholdJson,
   mergeHouseholdStates,
   parseImportedHouseholdJson,
+  stripDemoSampleData,
 } from './storage';
 
 describe('storage merge and serialization', () => {
@@ -72,5 +73,55 @@ describe('storage merge and serialization', () => {
     const parsed = parseImportedHouseholdJson(json);
     expect(parsed.accounts).toHaveLength(base.accounts.length);
     expect(parsed.snapshots).toHaveLength(base.snapshots.length);
+  });
+
+  it('creates blank initial state with 7 accounts and all zero budgets/records', () => {
+    const blank = createBlankHouseholdState(new Date('2026-12-08T00:00:00.000Z'));
+    expect(blank.accounts).toHaveLength(7);
+    expect(blank.snapshots).toHaveLength(0);
+    expect(blank.cardBills).toHaveLength(0);
+    expect(blank.fixedCosts).toHaveLength(0);
+    expect(blank.transactions).toHaveLength(0);
+    expect(blank.investments).toHaveLength(0);
+    expect(blank.investmentSnapshots).toHaveLength(0);
+    expect(blank.budgets.every((b) => b.limit === 0)).toBe(true);
+  });
+
+  it('strips demo sample items & demo budgets while preserving real user entries', () => {
+    const now = new Date('2026-12-08T00:00:00.000Z');
+    const demoWithUserEntry = createDemoHouseholdState(now);
+    demoWithUserEntry.snapshots.push({
+      id: 'snap-user-real',
+      accountId: 'acc-olive-bank',
+      balance: 250000,
+      recordedAt: '2026-12-08T01:00:00.000Z',
+      recordedBy: 'husband',
+      source: 'manual',
+      updatedAt: '2026-12-08T01:00:00.000Z',
+    });
+    demoWithUserEntry.investments.push({
+      id: 'inv-user-real',
+      category: 'nisa',
+      name: 'My Real NISA',
+      owner: 'husband',
+      broker: 'SBI証券',
+      currentValue: 500000,
+      costBasis: 450000,
+      isActive: true,
+      updatedAt: '2026-12-08T01:00:00.000Z',
+    });
+
+    const cleaned = stripDemoSampleData(demoWithUserEntry, now);
+    expect(cleaned.accounts).toHaveLength(7);
+    expect(cleaned.snapshots).toHaveLength(1);
+    expect(cleaned.snapshots[0].id).toBe('snap-user-real');
+    expect(cleaned.cardBills).toHaveLength(0);
+    expect(cleaned.fixedCosts).toHaveLength(0);
+    expect(cleaned.transactions).toHaveLength(0);
+    expect(cleaned.investments).toHaveLength(1);
+    expect(cleaned.investments[0].id).toBe('inv-user-real');
+    expect(cleaned.investmentSnapshots).toHaveLength(0);
+    expect(cleaned.budgets.every((b) => b.limit === 0)).toBe(true);
+    expect(cleaned.deletedIds['bill-demo-olive']).toBe(now.toISOString());
   });
 });

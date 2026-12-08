@@ -969,9 +969,26 @@ export const AccountsBillsView: React.FC<AccountsBillsViewProps> = ({
         </div>
 
         <div className="list-stack">
-          {activeInvestments
-            .filter((inv) => invCatFilter === 'all' || inv.category === invCatFilter)
-            .map((inv) => {
+          {(() => {
+            const filteredInvs = activeInvestments.filter(
+              (inv) => invCatFilter === 'all' || inv.category === invCatFilter,
+            );
+            if (filteredInvs.length === 0) {
+              return (
+                <div
+                  style={{
+                    padding: '16px 14px',
+                    borderRadius: 10,
+                    background: 'var(--bg-subtle)',
+                    fontSize: 13,
+                    color: 'var(--ink-secondary)',
+                  }}
+                >
+                  まだ銘柄・積立が登録されていません。上の「銘柄・積立を追加」または「スクショで一括更新」から登録できます。
+                </div>
+              );
+            }
+            return filteredInvs.map((inv) => {
               const gain = inv.currentValue - inv.costBasis;
               const gainPct =
                 inv.costBasis > 0 ? Math.round((gain / inv.costBasis) * 1000) / 10 : null;
@@ -1083,7 +1100,8 @@ export const AccountsBillsView: React.FC<AccountsBillsViewProps> = ({
                   </div>
                 </div>
               );
-            })}
+            });
+          })()}
         </div>
       </section>
 

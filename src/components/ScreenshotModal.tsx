@@ -187,7 +187,8 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
   const [activeTab, setActiveTab] = useState<'screenshot' | 'email'>(initialTab);
   const [queue, setQueue] = useState<ScreenshotQueueItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [showSamples, setShowSamples] = useState(true);
+  const [showSamples, setShowSamples] = useState(false);
+  const [showEmailSamples, setShowEmailSamples] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Email tab state
@@ -553,35 +554,53 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                   background: '#FAF8F3',
                 }}
               >
-                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-heading)', marginBottom: 8 }}>
-                  サンプルメール例で動作テスト
-                </div>
-                <div className="chip-row">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-heading)' }}>
+                    サンプル例で試す
+                  </span>
                   <button
-                    id="email-sample-smbc"
                     type="button"
-                    className="amount-chip"
-                    onClick={() => {
-                      setEmailText(SYNTHETIC_SMBC_EMAIL);
-                      setEmailRows([]);
-                      setEmailSummary('');
-                    }}
+                    className="btn btn-xs btn-secondary"
+                    onClick={() => setShowEmailSamples((v) => !v)}
                   >
-                    三井住友銀行 引落事前メール例（¥82,500）
-                  </button>
-                  <button
-                    id="email-sample-dcard"
-                    type="button"
-                    className="amount-chip"
-                    onClick={() => {
-                      setEmailText(SYNTHETIC_DCARD_EMAIL);
-                      setEmailRows([]);
-                      setEmailSummary('');
-                    }}
-                  >
-                    dカード GOLD 請求メール例（¥78,200）
+                    {showEmailSamples ? '隠す' : '開く'}
                   </button>
                 </div>
+                {showEmailSamples && (
+                  <div className="chip-row" style={{ marginTop: 9 }}>
+                    <button
+                      id="email-sample-smbc"
+                      type="button"
+                      className="amount-chip"
+                      onClick={() => {
+                        setEmailText(SYNTHETIC_SMBC_EMAIL);
+                        setEmailRows([]);
+                        setEmailSummary('');
+                      }}
+                    >
+                      三井住友銀行 引落事前メール例（¥82,500）
+                    </button>
+                    <button
+                      id="email-sample-dcard"
+                      type="button"
+                      className="amount-chip"
+                      onClick={() => {
+                        setEmailText(SYNTHETIC_DCARD_EMAIL);
+                        setEmailRows([]);
+                        setEmailSummary('');
+                      }}
+                    >
+                      dカード GOLD 請求メール例（¥78,200）
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="field">

@@ -258,14 +258,22 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
             <button
               id="apply-fixed-costs-btn"
               type="button"
-              className={`btn btn-sm ${pendingFixed.length > 0 ? 'btn-primary' : 'btn-safe'}`}
+              className={`btn btn-sm ${
+                pendingFixed.length > 0
+                  ? 'btn-primary'
+                  : state.fixedCosts.length === 0
+                    ? 'btn-secondary'
+                    : 'btn-safe'
+              }`}
               disabled={pendingFixed.length === 0}
               onClick={() => onApplyFixedCosts(selectedMonth)}
             >
               <PlusCircle size={15} />
               {pendingFixed.length > 0
                 ? `今月の固定費を一括登録（${pendingFixed.length}件・${formatYen(pendingTotal)}）`
-                : '今月分は登録済み ✓'}
+                : state.fixedCosts.length === 0
+                  ? '固定費テンプレート未登録'
+                  : '今月分は登録済み ✓'}
             </button>
           </div>
         </div>
@@ -374,54 +382,68 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
         )}
 
         <div className="list-stack">
-          {state.fixedCosts.map((fc) => {
-            const acc = state.accounts.find((a) => a.id === fc.accountId);
-            const cat = getCategoryDef(fc.categoryId);
-            const alreadyApplied = state.transactions.some(
-              (t) => t.date.startsWith(selectedMonth) && t.fixedCostId === fc.id,
-            );
-            return (
-              <div key={fc.id} className="list-row">
-                <div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-                    <span style={{ fontWeight: 700 }}>{fc.title}</span>
-                    <span className="pill pill-neutral">{cat.label}</span>
-                    {alreadyApplied ? (
-                      <span className="pill pill-safe">今月登録済</span>
-                    ) : fc.isActive ? (
-                      <span className="pill pill-warning">今月未登録</span>
-                    ) : (
-                      <span className="pill pill-neutral">停止中</span>
-                    )}
+          {state.fixedCosts.length === 0 ? (
+            <div
+              style={{
+                padding: '16px 14px',
+                borderRadius: 10,
+                background: 'var(--bg-subtle)',
+                fontSize: 13,
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              まだ固定費が登録されていません。上の「固定費を追加」から家賃・光熱費・通信費などを登録できます。
+            </div>
+          ) : (
+            state.fixedCosts.map((fc) => {
+              const acc = state.accounts.find((a) => a.id === fc.accountId);
+              const cat = getCategoryDef(fc.categoryId);
+              const alreadyApplied = state.transactions.some(
+                (t) => t.date.startsWith(selectedMonth) && t.fixedCostId === fc.id,
+              );
+              return (
+                <div key={fc.id} className="list-row">
+                  <div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontWeight: 700 }}>{fc.title}</span>
+                      <span className="pill pill-neutral">{cat.label}</span>
+                      {alreadyApplied ? (
+                        <span className="pill pill-safe">今月登録済</span>
+                      ) : fc.isActive ? (
+                        <span className="pill pill-warning">今月未登録</span>
+                      ) : (
+                        <span className="pill pill-neutral">停止中</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                      支払元: {acc?.name ?? '未設定'} ／ 毎月{fc.dayOfMonth}日
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
-                    支払元: {acc?.name ?? '未設定'} ／ 毎月{fc.dayOfMonth}日
-                  </div>
-                </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <strong className="tabular-nums" style={{ fontSize: 16 }}>
-                    {formatYen(fc.amount)}
-                  </strong>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-secondary"
-                    onClick={() => onUpdateFixedCost(fc.id, { isActive: !fc.isActive })}
-                  >
-                    {fc.isActive ? '停止' : '再開'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-danger-soft"
-                    onClick={() => onDeleteFixedCost(fc.id)}
-                    aria-label="固定費を削除"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <strong className="tabular-nums" style={{ fontSize: 16 }}>
+                      {formatYen(fc.amount)}
+                    </strong>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-secondary"
+                      onClick={() => onUpdateFixedCost(fc.id, { isActive: !fc.isActive })}
+                    >
+                      {fc.isActive ? '停止' : '再開'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-danger-soft"
+                      onClick={() => onDeleteFixedCost(fc.id)}
+                      aria-label="固定費を削除"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       </section>
 
@@ -432,35 +454,52 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
             <h3 className="card-title">カテゴリ別支出グラフ</h3>
           </div>
           <div className="chart-box" id="category-budget-chart">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart
-                data={chartData}
-                layout="vertical"
-                margin={{ top: 4, right: 16, left: 6, bottom: 4 }}
+            {chartData.length === 0 ? (
+              <div
+                style={{
+                  height: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '0 16px',
+                  textAlign: 'center',
+                  fontSize: 13,
+                  color: 'var(--ink-secondary)',
+                }}
               >
-                <CartesianGrid strokeDasharray="3 3" stroke="#E6E1D6" />
-                <XAxis
-                  type="number"
-                  tickFormatter={(v) => `${Math.round(Number(v) / 10000)}万`}
-                  tick={{ fontSize: 12, fill: '#5C6560' }}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="name"
-                  width={84}
-                  tick={{ fontSize: 12, fill: '#252E2B' }}
-                />
-                <Tooltip
-                  formatter={(v: unknown) => formatYen(Number(v ?? 0))}
-                  contentStyle={{ borderRadius: 12, border: '1px solid #E6E1D6', fontSize: 13 }}
-                />
-                <Bar dataKey="支出" radius={[0, 6, 6, 0]}>
-                  {chartData.map((entry, idx) => (
-                    <Cell key={idx} fill={entry.color} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
+                支出や予算を登録するとカテゴリ別グラフが表示されます
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={chartData}
+                  layout="vertical"
+                  margin={{ top: 4, right: 16, left: 6, bottom: 4 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E6E1D6" />
+                  <XAxis
+                    type="number"
+                    tickFormatter={(v) => `${Math.round(Number(v) / 10000)}万`}
+                    tick={{ fontSize: 12, fill: '#5C6560' }}
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="name"
+                    width={84}
+                    tick={{ fontSize: 12, fill: '#252E2B' }}
+                  />
+                  <Tooltip
+                    formatter={(v: unknown) => formatYen(Number(v ?? 0))}
+                    contentStyle={{ borderRadius: 12, border: '1px solid #E6E1D6', fontSize: 13 }}
+                  />
+                  <Bar dataKey="支出" radius={[0, 6, 6, 0]}>
+                    {chartData.map((entry, idx) => (
+                      <Cell key={idx} fill={entry.color} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            )}
           </div>
         </section>
 

@@ -1,8 +1,77 @@
-import { createDemoHouseholdState } from '../data/presets';
+import {
+  createBlankHouseholdState,
+  createDefaultBudgets,
+  createZeroBudgets,
+} from '../data/presets';
 import { HouseholdState, LocalPreferences } from '../types/kakeibo';
 
 const HOUSEHOLD_STORAGE_KEY = 'futari_kakeibo_state_v1';
 const PREFS_STORAGE_KEY = 'futari_kakeibo_prefs_v1';
+const CLEAN_START_MIGRATION_KEY = 'futari_kakeibo_clean_start_v2';
+
+function isDemoEntityId(id: string): boolean {
+  return id.includes('-demo-');
+}
+
+export function stripDemoSampleData(
+  state: HouseholdState,
+  now = new Date(),
+): HouseholdState {
+  const nowIso = now.toISOString();
+  const deletedIds: Record<string, string> = { ...(state.deletedIds ?? {}) };
+  let changed = false;
+
+  const filterOut = <T extends { id: string }>(
+    list: T[],
+    extraPredicate?: (item: T) => boolean,
+  ): T[] => {
+    const kept: T[] = [];
+    for (const item of list) {
+      if (isDemoEntityId(item.id) || (extraPredicate && extraPredicate(item))) {
+        deletedIds[item.id] = nowIso;
+        changed = true;
+      } else {
+        kept.push(item);
+      }
+    }
+    return kept;
+  };
+
+  const snapshots = filterOut(state.snapshots, (s) => s.source === 'seed');
+  const cardBills = filterOut(state.cardBills);
+  const fixedCosts = filterOut(state.fixedCosts);
+  const transactions = filterOut(state.transactions);
+  const investments = filterOut(state.investments ?? []);
+  const investmentSnapshots = filterOut(
+    state.investmentSnapshots ?? [],
+    (s) => s.source === 'seed',
+  );
+
+  const defaultBudgetMap = new Map(
+    createDefaultBudgets().map((b) => [b.categoryId, b.limit]),
+  );
+  const budgetsLookLikeDemo =
+    state.budgets.length === defaultBudgetMap.size &&
+    state.budgets.every((b) => defaultBudgetMap.get(b.categoryId) === b.limit);
+
+  const budgets = budgetsLookLikeDemo ? createZeroBudgets(nowIso) : state.budgets;
+  if (budgetsLookLikeDemo) {
+    changed = true;
+  }
+
+  return {
+    ...state,
+    snapshots,
+    cardBills,
+    fixedCosts,
+    transactions,
+    budgets,
+    investments,
+    investmentSnapshots,
+    deletedIds,
+    updatedAt: changed ? nowIso : state.updatedAt,
+  };
+}
 
 export function getDefaultLocalPreferences(): LocalPreferences {
   const envUrl =
@@ -62,20 +131,32 @@ export function saveLocalPreferences(prefs: LocalPreferences): void {
 
 export function loadHouseholdState(): HouseholdState {
   if (typeof window === 'undefined' || !window.localStorage) {
-    return createDemoHouseholdState();
+    return createBlankHouseholdState();
   }
   try {
     const raw = window.localStorage.getItem(HOUSEHOLD_STORAGE_KEY);
     if (!raw) {
-      const demo = createDemoHouseholdState();
-      saveHouseholdState(demo);
-      return demo;
+      const blank = createBlankHouseholdState();
+      saveHouseholdState(blank);
+      try {
+        window.localStorage.setItem(CLEAN_START_MIGRATION_KEY, '1');
+      } catch {
+        // Ignore storage quota errors
+      }
+      return blank;
     }
     const parsed = JSON.parse(raw) as HouseholdState;
     if (!isValidHouseholdState(parsed)) {
-      return createDemoHouseholdState();
+      const blank = createBlankHouseholdState();
+      saveHouseholdState(blank);
+      try {
+        window.localStorage.setItem(CLEAN_START_MIGRATION_KEY, '1');
+      } catch {
+        // Ignore storage quota errors
+      }
+      return blank;
     }
-    return {
+    const normalized: HouseholdState = {
       ...parsed,
       investments: Array.isArray(parsed.investments) ? parsed.investments : [],
       investmentSnapshots: Array.isArray(parsed.investmentSnapshots)
@@ -83,8 +164,28 @@ export function loadHouseholdState(): HouseholdState {
         : [],
       deletedIds: parsed.deletedIds ?? {},
     };
+
+    if (window.localStorage.getItem(CLEAN_START_MIGRATION_KEY) !== '1') {
+      const cleaned = stripDemoSampleData(normalized);
+      saveHouseholdState(cleaned);
+      try {
+        window.localStorage.setItem(CLEAN_START_MIGRATION_KEY, '1');
+      } catch {
+        // Ignore storage quota errors
+      }
+      return cleaned;
+    }
+
+    return normalized;
   } catch {
-    return createDemoHouseholdState();
+    const blank = createBlankHouseholdState();
+    saveHouseholdState(blank);
+    try {
+      window.localStorage.setItem(CLEAN_START_MIGRATION_KEY, '1');
+    } catch {
+      // Ignore storage quota errors
+    }
+    return blank;
   }
 }
 

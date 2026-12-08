@@ -780,7 +780,7 @@ export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
 
           <button type="button" className="btn btn-secondary btn-sm" onClick={onResetToDemo}>
             <RotateCcw size={15} />
-            サンプルデータに戻す
+            サンプルデータを試す（デモ読込）
           </button>
 
           <button type="button" className="btn btn-danger-soft btn-sm" onClick={onResetToBlank}>
