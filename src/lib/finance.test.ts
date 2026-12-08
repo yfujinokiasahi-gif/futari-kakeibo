@@ -1,8 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { createBlankHouseholdState, createDemoHouseholdState } from '../data/presets';
+import {
+  createBlankHouseholdState,
+  createDefaultInvestments,
+  createDemoHouseholdState,
+} from '../data/presets';
 import {
   buildBalanceHistorySeries,
+  buildCombinedAssetHistorySeries,
+  buildCombinedYoYComparisonSeries,
   buildYoYComparisonSeries,
+  calculateCombinedYoYOverview,
+  calculateInvestmentOverview,
   calculateMonthlyAssetChange,
   calculateMonthlySummary,
   calculateWithdrawalSafety,
@@ -254,5 +262,89 @@ describe('finance calculations', () => {
     expect(formatYen(150000)).toBe('¥150,000');
     expect(formatYen(-18400)).toBe('-¥18,400');
     expect(formatYen(93000, { showSign: true })).toBe('+¥93,000');
+  });
+
+  it('summarizes SBI investments (stocks, NISA, iDeCo) accurately', () => {
+    const invs = createDefaultInvestments();
+    const overview = calculateInvestmentOverview(invs);
+    expect(overview.totalValue).toBe(2660000);
+    expect(overview.totalCostBasis).toBe(2252000);
+    expect(overview.totalGain).toBe(408000);
+    expect(overview.monthlyContributionTotal).toBe(73000);
+    expect(overview.byCategory.stock.count).toBe(3);
+    expect(overview.byCategory.nisa.value).toBe(1120000);
+    expect(overview.byCategory.ideco.value).toBe(645000);
+  });
+
+  it('builds combined bank + SBI investment history and YoY overview on demo state', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+
+    const combinedSeries = buildCombinedAssetHistorySeries(
+      state.accounts,
+      state.snapshots,
+      state.investments,
+      state.investmentSnapshots,
+      12,
+      fixedNow,
+    );
+    expect(combinedSeries).toHaveLength(12);
+    const latest = combinedSeries[11];
+    expect(latest.bankTotal).toBe(2813000);
+    expect(latest.investmentTotal).toBe(2660000);
+    expect(latest.grandTotal).toBe(5473000);
+
+    const combinedYoY = calculateCombinedYoYOverview(
+      state.accounts,
+      state.snapshots,
+      state.investments,
+      state.investmentSnapshots,
+      fixedNow,
+    );
+    expect(combinedYoY.grandTotal.current).toBe(5473000);
+    expect(combinedYoY.grandTotal.diff).not.toBeNull();
+    expect(combinedYoY.grandTotal.diff ?? 0).toBeGreaterThan(0);
+
+    const nisaYoY = buildCombinedYoYComparisonSeries(
+      state.accounts,
+      state.snapshots,
+      state.investments,
+      state.investmentSnapshots,
+      12,
+      'inv_nisa',
+      fixedNow,
+    );
+    expect(nisaYoY).toHaveLength(12);
+    expect(nisaYoY[11].currentYear).toBe(1120000);
+    expect(nisaYoY[11].previousYear).not.toBeNull();
+  });
+
+  it('excludes excludeFromTotal banks from bankTotal & grandTotal while keeping withdrawal safety', () => {
+    const fixedNow = new Date('2026-12-05T10:00:00.000Z');
+    const state = createDemoHouseholdState(fixedNow);
+    state.accounts = state.accounts.map((a) =>
+      a.id === 'acc-sbi-husband' ? { ...a, excludeFromTotal: true } : a,
+    );
+
+    const combinedYoY = calculateCombinedYoYOverview(
+      state.accounts,
+      state.snapshots,
+      state.investments,
+      state.investmentSnapshots,
+      fixedNow,
+    );
+    expect(combinedYoY.bankTotal.current).toBe(2813000 - 1240000);
+    expect(combinedYoY.grandTotal.current).toBe(5473000 - 1240000);
+
+    const safeties = calculateWithdrawalSafety(
+      state.accounts,
+      state.snapshots,
+      state.cardBills,
+      state.fixedCosts,
+      '2026-12-05',
+    );
+    const sbiSafety = safeties.find((s) => s.bankAccount.id === 'acc-sbi-husband');
+    expect(sbiSafety).toBeDefined();
+    expect(sbiSafety?.currentBalance).toBe(1240000);
   });
 });

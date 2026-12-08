@@ -3,6 +3,7 @@ import {
   Camera,
   Check,
   ImagePlus,
+  Mail,
   Sparkles,
   Trash2,
   Upload,
@@ -10,13 +11,21 @@ import {
   X,
 } from 'lucide-react';
 import { BatchScreenshotInputItem } from '../hooks/useHouseholdStore';
+import { parseBillingEmailText } from '../lib/emailParser';
 import { parseOcrTextToBankData } from '../lib/ocrParser';
 import {
   analyzeScreenshot,
   generateSampleBankScreenshot,
   SamplePresetId,
 } from '../lib/screenshotAnalyzer';
-import { Account, CoupleNames, MemberRole, ScreenshotAnalysisResult } from '../types/kakeibo';
+import {
+  Account,
+  CoupleNames,
+  InputSource,
+  InvestmentAsset,
+  MemberRole,
+  ScreenshotAnalysisResult,
+} from '../types/kakeibo';
 
 interface ScreenshotQueueItem {
   id: string;
@@ -26,18 +35,31 @@ interface ScreenshotQueueItem {
   progressPct: number;
   progressText: string;
   analysis: ScreenshotAnalysisResult | null;
-  recordType: 'bank_balance' | 'card_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
   accountId: string;
+  investmentId: string;
   amountStr: string;
   dueDate: string;
+  noteOverride?: string;
+}
+
+interface EmailDraftRow {
+  id: string;
+  accountId: string;
+  label: string;
+  amountStr: string;
+  dueDate: string;
+  note: string;
 }
 
 interface ScreenshotModalProps {
   accounts: Account[];
+  investments: InvestmentAsset[];
   coupleNames: CoupleNames;
   activeMember: MemberRole;
   geminiApiKey: string;
   preselectedAccountId?: string;
+  initialTab?: 'screenshot' | 'email';
   onClose: () => void;
   onApplyItems: (items: BatchScreenshotInputItem[]) => void;
   onOpenAiSettings: () => void;
@@ -74,7 +96,37 @@ const SAMPLE_BUTTONS: Array<{ id: SamplePresetId; label: string; hintText: strin
     label: '住信SBI（残高 ¥1,285,000）',
     hintText: '住信SBIネット銀行 代表口座 普通預金 口座残高 1,285,000円',
   },
+  {
+    id: 'smbc_email',
+    label: '三井住友銀行 引落メール（¥82,500）',
+    hintText:
+      '【三井住友銀行】口座引き落としの事前お知らせ\n口座引落予定日：2026年12月26日\n◆明細 1\n引落金額：82,500円\n内容 ： ミツイスミトモカード（カ',
+  },
+  {
+    id: 'moneytree_list',
+    label: 'Moneytree 一覧（4件一括）',
+    hintText:
+      'Moneytree 口座一覧\n三井住友銀行 Olive 715,000円\n第四北越銀行 435,000円\nゆうちょ銀行 162,000円\nSBI証券 NISA 1,180,000円',
+  },
+  {
+    id: 'sbi_portfolio',
+    label: 'SBI証券 資産一覧（5件一括）',
+    hintText:
+      'SBI証券 保有資産一覧\nトヨタ自動車(7203) 310,000円\nNTT(9432) 242,000円\n三菱UFJ(8306) 385,000円\nNISA 1,180,000円\nSBI iDeCo 670,000円',
+  },
 ];
+
+const SYNTHETIC_SMBC_EMAIL = `件名: 【三井住友銀行】口座引き落としの事前お知らせ
+口座引落予定日： 2026年12月26日
+
+◆明細 1
+引落金額： 82,500円
+内容 ： ミツイスミトモカード（カ`;
+
+const SYNTHETIC_DCARD_EMAIL = `件名: dカード GOLD お支払い金額確定のご案内
+お支払い予定日： 2026年12月10日
+ご請求予定金額： 78,200円
+ご利用ポイント： 1,250 pt`;
 
 function defaultDueDateForAccount(account: Account | undefined): string {
   const day = account?.paymentDay ?? 10;
@@ -122,20 +174,31 @@ function pickMatchingAccountId(
 
 export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
   accounts,
+  investments,
   coupleNames,
   activeMember,
   geminiApiKey,
   preselectedAccountId,
+  initialTab = 'screenshot',
   onClose,
   onApplyItems,
   onOpenAiSettings,
 }) => {
+  const [activeTab, setActiveTab] = useState<'screenshot' | 'email'>(initialTab);
   const [queue, setQueue] = useState<ScreenshotQueueItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showSamples, setShowSamples] = useState(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Email tab state
+  const [emailText, setEmailText] = useState('');
+  const [emailProviderLabel, setEmailProviderLabel] = useState('');
+  const [emailSummary, setEmailSummary] = useState('');
+  const [emailRows, setEmailRows] = useState<EmailDraftRow[]>([]);
+
   const activeAccounts = accounts.filter((a) => a.isActive);
+  const activeInvestments = investments.filter((inv) => inv.isActive);
+  const cardAccounts = activeAccounts.filter((a) => a.type === 'credit_card');
 
   const enqueueFiles = async (
     files: File[],
@@ -157,6 +220,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         analysis: null,
         recordType: initialAccount?.type === 'credit_card' ? 'card_bill' : 'bank_balance',
         accountId: initialAccount?.id ?? '',
+        investmentId: activeInvestments[0]?.id ?? '',
         amountStr: '',
         dueDate: defaultDueDateForAccount(initialAccount),
       };
@@ -165,6 +229,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
 
       const { prepared, result } = await analyzeScreenshot(file, accounts, activeMember, {
         geminiApiKey,
+        investments: activeInvestments,
         onProgress: (pct, text) => {
           setQueue((prev) =>
             prev.map((q) =>
@@ -174,10 +239,86 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         },
       });
 
-      // If offline / CDN blocked on synthetic test samples, preserve real parser demonstration
+      const expectedBatchCount = sampleFallbackHint
+        ? sampleFallbackHint
+            .split('\n')
+            .filter((l) => /[\d,]+円/.test(l) && !/引落金額/.test(l)).length
+        : 0;
       let finalResult = result;
-      if (sampleFallbackHint && (result.engine === 'manual' || result.amount === null)) {
-        finalResult = parseOcrTextToBankData(sampleFallbackHint, accounts, activeMember);
+      if (
+        sampleFallbackHint &&
+        (result.engine === 'manual' ||
+          result.amount === null ||
+          (expectedBatchCount >= 2 &&
+            (!result.batchItems || result.batchItems.length < expectedBatchCount)))
+      ) {
+        finalResult = parseOcrTextToBankData(
+          sampleFallbackHint,
+          accounts,
+          activeMember,
+          new Date(),
+          activeInvestments,
+        );
+      }
+
+      const resolvedPreview = prepared.dataUrl || localUrl;
+      if (prepared.dataUrl) {
+        URL.revokeObjectURL(localUrl);
+      }
+
+      if (finalResult.batchItems && finalResult.batchItems.length >= 2) {
+        const expandedRows: ScreenshotQueueItem[] = finalResult.batchItems.map((b, idx) => {
+          const itemAccId = b.accountId || initialAccount?.id || activeAccounts[0]?.id || '';
+          const itemAcc = accounts.find((a) => a.id === itemAccId);
+          return {
+            id: `${id}-${idx}`,
+            fileName: `${file.name} — ${b.label || `#${idx + 1}`}`,
+            previewUrl: resolvedPreview,
+            status: 'ready',
+            progressPct: 100,
+            progressText: '一括解析完了',
+            analysis: {
+              ...finalResult,
+              amount: b.amount,
+              dueDate: b.dueDate ?? finalResult.dueDate,
+              summary: `${b.label} / ¥${b.amount.toLocaleString('ja-JP')}`,
+            },
+            recordType: b.recordType,
+            accountId: itemAccId,
+            investmentId: b.investmentId || activeInvestments[0]?.id || '',
+            amountStr: String(b.amount),
+            dueDate: b.dueDate || defaultDueDateForAccount(itemAcc),
+            noteOverride: b.note,
+          };
+        });
+        setQueue((prev) => prev.flatMap((q) => (q.id === id ? expandedRows : [q])));
+        continue;
+      }
+
+      if (
+        finalResult.batchItems?.length === 1 &&
+        finalResult.batchItems[0].recordType === 'investment_value'
+      ) {
+        const singleInv = finalResult.batchItems[0];
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === id
+              ? {
+                  ...q,
+                  previewUrl: resolvedPreview,
+                  status: 'ready',
+                  progressPct: 100,
+                  progressText: '解析完了',
+                  analysis: finalResult,
+                  recordType: 'investment_value',
+                  investmentId: singleInv.investmentId || activeInvestments[0]?.id || '',
+                  amountStr: String(singleInv.amount),
+                  noteOverride: singleInv.note,
+                }
+              : q,
+          ),
+        );
+        continue;
       }
 
       const resolvedAccountId =
@@ -191,7 +332,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
           q.id === id
             ? {
                 ...q,
-                previewUrl: prepared.dataUrl || q.previewUrl,
+                previewUrl: resolvedPreview,
                 status: 'ready',
                 progressPct: 100,
                 progressText: '解析完了',
@@ -205,9 +346,6 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
             : q,
         ),
       );
-      if (prepared.dataUrl) {
-        URL.revokeObjectURL(localUrl);
-      }
     }
   };
 
@@ -223,26 +361,45 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
   const removeItem = (id: string) => {
     setQueue((prev) => {
       const target = prev.find((q) => q.id === id);
-      if (target?.previewUrl.startsWith('blob:')) {
+      const rest = prev.filter((q) => q.id !== id);
+      if (
+        target?.previewUrl.startsWith('blob:') &&
+        !rest.some((r) => r.previewUrl === target.previewUrl)
+      ) {
         URL.revokeObjectURL(target.previewUrl);
       }
-      return prev.filter((q) => q.id !== id);
+      return rest;
     });
   };
 
   const buildPayload = (item: ScreenshotQueueItem): BatchScreenshotInputItem | null => {
     const cleanAmount = Number(item.amountStr.replace(/[^0-9]/g, ''));
-    if (!item.accountId || !Number.isFinite(cleanAmount) || item.amountStr.trim() === '') {
+    if (!Number.isFinite(cleanAmount) || item.amountStr.trim() === '') {
       return null;
     }
+    const source: InputSource =
+      item.analysis?.engine === 'gemini' ? 'screenshot_ai' : 'screenshot_ocr';
+
+    if (item.recordType === 'investment_value') {
+      if (!item.investmentId) return null;
+      return {
+        recordType: 'investment_value',
+        investmentId: item.investmentId,
+        amount: cleanAmount,
+        source,
+        note: item.noteOverride ?? `${item.fileName} より反映`,
+      };
+    }
+
+    if (!item.accountId) return null;
     return {
       recordType: item.recordType,
       accountId: item.accountId,
       amount: cleanAmount,
-      source: item.analysis?.engine === 'gemini' ? 'screenshot_ai' : 'screenshot_ocr',
+      source,
       dueDate: item.recordType === 'card_bill' ? item.dueDate : undefined,
       billingMonth: item.recordType === 'card_bill' ? item.dueDate.slice(0, 7) : undefined,
-      note: `${item.fileName} より反映`,
+      note: item.noteOverride ?? `${item.fileName} より反映`,
     };
   };
 
@@ -276,6 +433,50 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
     updateItem(item.id, { accountId: nextId });
   };
 
+  const handleParseEmail = (textOverride?: string) => {
+    const targetText = textOverride ?? emailText;
+    const parsed = parseBillingEmailText(targetText, accounts);
+    setEmailProviderLabel(parsed.providerLabel);
+    setEmailSummary(parsed.summary);
+    setEmailRows(
+      parsed.items.map((item, idx) => {
+        const fallbackCardId = cardAccounts[0]?.id ?? activeAccounts[0]?.id ?? '';
+        const accId = item.accountId || fallbackCardId;
+        const acc = accounts.find((a) => a.id === accId);
+        return {
+          id: `email-${Date.now().toString(36)}-${idx}`,
+          accountId: accId,
+          label: item.label,
+          amountStr: String(item.amount),
+          dueDate: item.dueDate || parsed.dueDate || defaultDueDateForAccount(acc),
+          note: item.note ?? '請求メールより取込',
+        };
+      }),
+    );
+  };
+
+  const validEmailPayloads: BatchScreenshotInputItem[] = emailRows
+    .map((row): BatchScreenshotInputItem | null => {
+      const amt = Number(row.amountStr.replace(/[^0-9]/g, ''));
+      if (!row.accountId || !Number.isFinite(amt) || amt <= 0) return null;
+      return {
+        recordType: 'card_bill',
+        accountId: row.accountId,
+        amount: amt,
+        source: 'email',
+        dueDate: row.dueDate,
+        billingMonth: row.dueDate.slice(0, 7),
+        note: row.note,
+      };
+    })
+    .filter((x): x is BatchScreenshotInputItem => x !== null);
+
+  const handleApplyEmail = () => {
+    if (validEmailPayloads.length === 0) return;
+    onApplyItems(validEmailPayloads);
+    onClose();
+  };
+
   return (
     <div
       id="screenshot-modal"
@@ -288,14 +489,18 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         <div className="modal-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div className="brand-mark" style={{ width: 32, height: 32 }}>
-              <Camera size={17} />
+              {activeTab === 'email' ? <Mail size={17} /> : <Camera size={17} />}
             </div>
             <div>
               <h2 className="card-title" style={{ fontSize: 16 }}>
-                スクショから残高・請求額を入力
+                {activeTab === 'email'
+                  ? '請求メール本文から自動取込'
+                  : 'スクショから残高・投資・請求額を入力'}
               </h2>
               <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                銀行・クレカアプリのスクショを選ぶだけで金額と口座を自動判定します
+                {activeTab === 'email'
+                  ? '三井住友銀行・Vpass・dカードのメールを貼り付けて引き落とし予定を抽出します'
+                  : '銀行・クレカ・Moneytree・SBI証券のスクショから金額を自動判定します'}
               </div>
             </div>
           </div>
@@ -312,6 +517,192 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         </div>
 
         <div className="modal-body">
+          {/* Mode Tab Switcher */}
+          <div className="filter-tabs" role="tablist" aria-label="入力方法切替" style={{ alignSelf: 'flex-start' }}>
+            <button
+              id="modal-tab-screenshot"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'screenshot'}
+              className={`filter-tab ${activeTab === 'screenshot' ? 'active' : ''}`}
+              onClick={() => setActiveTab('screenshot')}
+            >
+              <Camera size={14} style={{ marginRight: 5, verticalAlign: '-2px' }} />
+              スクショから読取
+            </button>
+            <button
+              id="modal-tab-email"
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'email'}
+              className={`filter-tab ${activeTab === 'email' ? 'active' : ''}`}
+              onClick={() => setActiveTab('email')}
+            >
+              <Mail size={14} style={{ marginRight: 5, verticalAlign: '-2px' }} />
+              請求メール本文から取込
+            </button>
+          </div>
+
+          {activeTab === 'email' ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div
+                style={{
+                  border: '1px solid var(--border-subtle)',
+                  borderRadius: 12,
+                  padding: '10px 12px',
+                  background: '#FAF8F3',
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-heading)', marginBottom: 8 }}>
+                  サンプルメール例で動作テスト
+                </div>
+                <div className="chip-row">
+                  <button
+                    id="email-sample-smbc"
+                    type="button"
+                    className="amount-chip"
+                    onClick={() => {
+                      setEmailText(SYNTHETIC_SMBC_EMAIL);
+                      setEmailRows([]);
+                      setEmailSummary('');
+                    }}
+                  >
+                    三井住友銀行 引落事前メール例（¥82,500）
+                  </button>
+                  <button
+                    id="email-sample-dcard"
+                    type="button"
+                    className="amount-chip"
+                    onClick={() => {
+                      setEmailText(SYNTHETIC_DCARD_EMAIL);
+                      setEmailRows([]);
+                      setEmailSummary('');
+                    }}
+                  >
+                    dカード GOLD 請求メール例（¥78,200）
+                  </button>
+                </div>
+              </div>
+
+              <div className="field">
+                <label htmlFor="email-paste-textarea" className="field-label">
+                  メール本文を貼り付け
+                </label>
+                <textarea
+                  id="email-paste-textarea"
+                  className="input"
+                  rows={6}
+                  style={{ width: '100%', fontFamily: 'inherit', resize: 'vertical' }}
+                  placeholder="三井住友銀行の「口座引き落としの事前お知らせ」、Vpass、dカード GOLD のメール本文を貼り付けてください"
+                  value={emailText}
+                  onChange={(e) => setEmailText(e.target.value)}
+                />
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <button
+                  id="email-parse-btn"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!emailText.trim()}
+                  onClick={() => handleParseEmail()}
+                >
+                  <Wand2 size={15} />
+                  メール本文を解析
+                </button>
+                {emailSummary && (
+                  <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                    {emailProviderLabel ? `【${emailProviderLabel}】` : ''}
+                    {emailSummary}
+                  </span>
+                )}
+              </div>
+
+              {emailRows.length > 0 && (
+                <div className="list-stack">
+                  {emailRows.map((row) => (
+                    <div
+                      key={row.id}
+                      className="list-row list-row-white"
+                      style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="pill pill-safe">メール解析結果</span>
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-danger-soft"
+                          onClick={() =>
+                            setEmailRows((prev) => prev.filter((r) => r.id !== row.id))
+                          }
+                          aria-label="明細を削除"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+
+                      <div className="form-grid form-grid-3">
+                        <div className="field">
+                          <label className="field-label">対象カード・口座</label>
+                          <select
+                            className="select"
+                            value={row.accountId}
+                            onChange={(e) =>
+                              setEmailRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, accountId: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          >
+                            {activeAccounts.map((a) => (
+                              <option key={a.id} value={a.id}>
+                                {a.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="field">
+                          <label className="field-label">引落金額（円）</label>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            className="input tabular-nums"
+                            value={row.amountStr}
+                            onChange={(e) =>
+                              setEmailRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, amountStr: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+
+                        <div className="field">
+                          <label className="field-label">引き落とし予定日</label>
+                          <input
+                            type="date"
+                            className="input"
+                            value={row.dueDate}
+                            onChange={(e) =>
+                              setEmailRows((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, dueDate: e.target.value } : r,
+                                ),
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
           {/* Engine indicator */}
           <div
             style={{
@@ -570,68 +961,111 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                             >
                               クレカ請求額として記録
                             </button>
+                            {activeInvestments.length > 0 && (
+                              <button
+                                type="button"
+                                className={`filter-tab ${
+                                  item.recordType === 'investment_value' ? 'active' : ''
+                                }`}
+                                onClick={() =>
+                                  updateItem(item.id, {
+                                    recordType: 'investment_value',
+                                    investmentId: item.investmentId || activeInvestments[0].id,
+                                  })
+                                }
+                              >
+                                SBI投資評価額として記録
+                              </button>
+                            )}
                           </div>
 
                           <div className="form-grid form-grid-2">
-                            <div className="field">
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                }}
-                              >
-                                <label className="field-label">対象口座・カード</label>
-                                {isDaishi && (
-                                  <button
-                                    type="button"
-                                    className="btn btn-xs btn-secondary"
-                                    onClick={() => toggleDaishiOwner(item)}
-                                  >
-                                    {coupleNames.husband} ⇄ {coupleNames.wife} 切替
-                                  </button>
-                                )}
-                              </div>
-                              <select
-                                className="select"
-                                value={item.accountId}
-                                onChange={(e) => {
-                                  const nextAcc = accounts.find((a) => a.id === e.target.value);
-                                  updateItem(item.id, {
-                                    accountId: e.target.value,
-                                    recordType:
-                                      nextAcc?.type === 'credit_card'
-                                        ? 'card_bill'
-                                        : 'bank_balance',
-                                    dueDate: defaultDueDateForAccount(nextAcc),
-                                  });
-                                }}
-                              >
-                                {(() => {
-                                  const desiredType =
-                                    item.recordType === 'card_bill' ? 'credit_card' : 'bank';
-                                  const matching = activeAccounts.filter((a) => a.type === desiredType);
-                                  const options = matching.length > 0 ? matching : activeAccounts;
-                                  return options.map((a) => (
-                                    <option key={a.id} value={a.id}>
-                                      {a.name}（
-                                      {a.owner === 'husband'
-                                        ? coupleNames.husband
-                                        : a.owner === 'wife'
-                                          ? coupleNames.wife
-                                          : '共通'}
+                            {item.recordType === 'investment_value' ? (
+                              <div className="field">
+                                <label className="field-label">対象のSBI銘柄・積立</label>
+                                <select
+                                  className="select"
+                                  value={item.investmentId}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { investmentId: e.target.value })
+                                  }
+                                >
+                                  {activeInvestments.map((inv) => (
+                                    <option key={inv.id} value={inv.id}>
+                                      {inv.name}（
+                                      {inv.category === 'stock'
+                                        ? '個別株'
+                                        : inv.category === 'nisa'
+                                          ? 'NISA'
+                                          : 'iDeCo'}
                                       ）
                                     </option>
-                                  ));
-                                })()}
-                              </select>
-                            </div>
+                                  ))}
+                                </select>
+                              </div>
+                            ) : (
+                              <div className="field">
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                  }}
+                                >
+                                  <label className="field-label">対象口座・カード</label>
+                                  {isDaishi && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-secondary"
+                                      onClick={() => toggleDaishiOwner(item)}
+                                    >
+                                      {coupleNames.husband} ⇄ {coupleNames.wife} 切替
+                                    </button>
+                                  )}
+                                </div>
+                                <select
+                                  className="select"
+                                  value={item.accountId}
+                                  onChange={(e) => {
+                                    const nextAcc = accounts.find((a) => a.id === e.target.value);
+                                    updateItem(item.id, {
+                                      accountId: e.target.value,
+                                      recordType:
+                                        nextAcc?.type === 'credit_card'
+                                          ? 'card_bill'
+                                          : 'bank_balance',
+                                      dueDate: defaultDueDateForAccount(nextAcc),
+                                    });
+                                  }}
+                                >
+                                  {(() => {
+                                    const desiredType =
+                                      item.recordType === 'card_bill' ? 'credit_card' : 'bank';
+                                    const matching = activeAccounts.filter((a) => a.type === desiredType);
+                                    const options = matching.length > 0 ? matching : activeAccounts;
+                                    return options.map((a) => (
+                                      <option key={a.id} value={a.id}>
+                                        {a.name}（
+                                        {a.owner === 'husband'
+                                          ? coupleNames.husband
+                                          : a.owner === 'wife'
+                                            ? coupleNames.wife
+                                            : '共通'}
+                                        ）
+                                      </option>
+                                    ));
+                                  })()}
+                                </select>
+                              </div>
+                            )}
 
                             <div className="field">
                               <label className="field-label">
-                                {item.recordType === 'bank_balance'
-                                  ? '読み取り残高（円）'
-                                  : '請求予定金額（円）'}
+                                {item.recordType === 'investment_value'
+                                  ? '現在評価額（円）'
+                                  : item.recordType === 'bank_balance'
+                                    ? '読み取り残高（円）'
+                                    : '請求予定金額（円）'}
                               </label>
                               <input
                                 type="number"
@@ -704,29 +1138,58 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               })}
             </div>
           )}
+            </>
+          )}
         </div>
 
         <div className="modal-foot">
-          <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-            {readyValidItems.length > 0
-              ? `${readyValidItems.length}件の内容を家計簿に反映できます`
-              : 'スクショを選択または上のサンプルボタンでお試しください'}
-          </span>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="btn btn-secondary" onClick={onClose}>
-              閉じる
-            </button>
-            <button
-              id="screenshot-apply-all-btn"
-              type="button"
-              className="btn btn-primary"
-              disabled={readyValidItems.length === 0}
-              onClick={applyAll}
-            >
-              <Check size={16} />
-              まとめて反映（{readyValidItems.length}件）
-            </button>
-          </div>
+          {activeTab === 'email' ? (
+            <>
+              <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                {validEmailPayloads.length > 0
+                  ? `${validEmailPayloads.length}件の請求予定を反映できます`
+                  : 'メール本文を貼り付けて「メール本文を解析」を押してください'}
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={onClose}>
+                  閉じる
+                </button>
+                <button
+                  id="email-apply-btn"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={validEmailPayloads.length === 0}
+                  onClick={handleApplyEmail}
+                >
+                  <Check size={16} />
+                  この請求を反映（{validEmailPayloads.length}件）
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <span style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                {readyValidItems.length > 0
+                  ? `${readyValidItems.length}件の内容を家計簿に反映できます`
+                  : 'スクショを選択または上のサンプルボタンでお試しください'}
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" className="btn btn-secondary" onClick={onClose}>
+                  閉じる
+                </button>
+                <button
+                  id="screenshot-apply-all-btn"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={readyValidItems.length === 0}
+                  onClick={applyAll}
+                >
+                  <Check size={16} />
+                  まとめて反映（{readyValidItems.length}件）
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

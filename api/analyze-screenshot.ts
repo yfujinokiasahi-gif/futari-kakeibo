@@ -16,6 +16,14 @@ interface AccountHint {
   presetKey: string;
 }
 
+interface InvestmentHint {
+  id: string;
+  name: string;
+  category: string;
+  ticker?: string;
+  broker: string;
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse) {
   res.setHeader('Content-Type', 'application/json');
 
@@ -37,6 +45,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       mimeType?: string;
       activeOwner?: 'husband' | 'wife';
       accounts?: AccountHint[];
+      investments?: InvestmentHint[];
     };
 
     if (!body.imageBase64) {
@@ -48,20 +57,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     const accountListText = (body.accounts ?? [])
       .map((a) => `- id: "${a.id}", name: "${a.name}", owner: "${a.owner}", type: "${a.type}", presetKey: "${a.presetKey}"`)
       .join('\n');
+    const investmentListText = (body.investments ?? [])
+      .map((inv) => `- id: "${inv.id}", name: "${inv.name}", category: "${inv.category}", ticker: "${inv.ticker ?? ''}", broker: "${inv.broker}"`)
+      .join('\n');
 
-    const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリまたはクレジットカードアプリのスクリーンショットを解析し、正確なJSONを1つ返してください。
+    const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、または引き落としお知らせメールのスクリーンショットを解析し、正確なJSONを1つ返してください。
 
 現在の操作ユーザー: ${activeOwnerLabel}
-登録済み口座一覧:
+登録済み口座・カード一覧:
 ${accountListText}
 
+登録済み投資・証券資産一覧:
+${investmentListText || '（未登録）'}
+
 抽出ルール:
-1. 銀行口座の残高画面なら recordType = "bank_balance"、クレジットカードの請求額・支払い予定額画面なら recordType = "card_bill"。
-2. 金額 (amount) は「普通預金残高」「現在高」「口座残高」または「次回お支払い予定金額」「ご請求金額」の数値を整数（円）で抽出してください。ポイント(Vポイント/dポイント)、利用可能枠、口座番号は絶対に主金額にしないでください。
-3. 複数口座や候補金額があれば candidates に { amount, label, score } として最大4件入れてください。
-4. 第四北越銀行（旧・第四銀行）のように夫・妻の両方に口座がある場合は、現在の操作ユーザー (${activeOwnerLabel}) に合う方の account id を優先してください。
-5. クレジットカードの引き落とし日が読み取れる場合は dueDate を "YYYY-MM-DD" 形式で、請求月を billingMonth ("YYYY-MM") で返してください。不明なら null。
-6. detectedPreset は "olive_bank" | "olive_card" | "daishi" | "sbi" | "yucho" | "dcard" | "other" のいずれか。
+1. 単一の銀行口座なら recordType = "bank_balance"、単一のクレカ請求や引き落とし通知メールなら recordType = "card_bill"。
+2. 金額 (amount) は「普通預金残高」「現在高」「口座残高」「次回お支払い予定金額」「ご請求金額」「引落金額」を整数（円）で抽出してください。ポイントや利用可能枠は絶対に主金額にしないでください。
+3. 第四北越銀行のように夫・妻の両方に口座がある場合は、現在の操作ユーザー (${activeOwnerLabel}) に合う方の account id を優先してください。
+4. Moneytree一覧、SBI証券の保有株/NISA/iDeCo一覧、または複数明細のある引き落とし通知メールのように「1枚の中に複数の口座・銘柄・明細」がある場合は、batchItems 配列にすべての項目を返してください。
+5. クレジットカードの引き落とし日が読み取れる場合は dueDate ("YYYY-MM-DD") と billingMonth ("YYYY-MM") を返してください。
 
 返すJSONスキーマ:
 {
@@ -70,6 +84,17 @@ ${accountListText}
   "suggestedAccountId": "string",
   "amount": number | null,
   "candidates": [{ "amount": number, "label": "string", "score": number }],
+  "batchItems": [{
+    "recordType": "bank_balance" | "card_bill" | "investment_value",
+    "accountId": "string | null",
+    "investmentId": "string | null",
+    "label": "string",
+    "amount": number,
+    "dueDate": "YYYY-MM-DD | null",
+    "billingMonth": "YYYY-MM | null",
+    "confidence": "high" | "medium" | "low",
+    "note": "string"
+  }],
   "dueDate": "YYYY-MM-DD" | null,
   "billingMonth": "YYYY-MM" | null,
   "confidence": "high" | "medium" | "low",
@@ -123,6 +148,7 @@ ${accountListText}
       suggestedAccountId: parsed.suggestedAccountId ?? '',
       amount: typeof parsed.amount === 'number' ? Math.round(parsed.amount) : null,
       candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+      batchItems: Array.isArray(parsed.batchItems) ? parsed.batchItems : undefined,
       dueDate: parsed.dueDate ?? undefined,
       billingMonth: parsed.billingMonth ?? undefined,
       confidence: parsed.confidence ?? 'medium',

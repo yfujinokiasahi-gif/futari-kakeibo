@@ -52,7 +52,7 @@ export const Navigation: React.FC<NavigationProps> = ({
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: 'ホーム', icon: <Home size={18} /> },
-    { id: 'accounts', label: '口座・引落', icon: <Landmark size={18} /> },
+    { id: 'accounts', label: '資産・引落', icon: <Landmark size={18} /> },
     { id: 'budget', label: '収支・固定費', icon: <PieChart size={18} /> },
     { id: 'sync', label: '同期・設定', icon: <Settings size={18} /> },
   ];
@@ -203,7 +203,7 @@ export const Navigation: React.FC<NavigationProps> = ({
           onClick={() => onSelectTab('accounts')}
         >
           <Landmark size={20} />
-          <span>口座・引落</span>
+          <span>資産・引落</span>
         </button>
 
         <div className="mobile-fab-wrap">

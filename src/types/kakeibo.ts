@@ -44,11 +44,42 @@ export interface Account {
   withdrawalAccountId?: string;
   closingDay?: number;
   paymentDay?: number;
+  excludeFromTotal?: boolean;
   isActive: boolean;
   updatedAt: string;
 }
 
-export type InputSource = 'screenshot_ai' | 'screenshot_ocr' | 'manual' | 'seed';
+export type InputSource = 'screenshot_ai' | 'screenshot_ocr' | 'manual' | 'email' | 'seed';
+
+export type InvestmentCategory = 'stock' | 'nisa' | 'ideco';
+
+export interface InvestmentAsset {
+  id: string;
+  category: InvestmentCategory;
+  name: string;
+  ticker?: string;
+  shares?: number;
+  owner: Owner;
+  broker: string;
+  currentValue: number;
+  costBasis: number;
+  monthlyContribution?: number;
+  isActive: boolean;
+  note?: string;
+  updatedAt: string;
+}
+
+export interface InvestmentSnapshot {
+  id: string;
+  investmentId: string;
+  value: number;
+  costBasis?: number;
+  recordedAt: string;
+  recordedBy: MemberRole;
+  source: InputSource;
+  note?: string;
+  updatedAt: string;
+}
 
 export interface BalanceSnapshot {
   id: string;
@@ -120,6 +151,8 @@ export interface HouseholdState {
   fixedCosts: FixedCostTemplate[];
   transactions: Transaction[];
   budgets: MonthlyBudget[];
+  investments: InvestmentAsset[];
+  investmentSnapshots: InvestmentSnapshot[];
   deletedIds: Record<string, string>;
   updatedAt: string;
 }
@@ -168,6 +201,18 @@ export interface MonthlySummary {
   categories: CategoryBreakdownItem[];
 }
 
+export interface BatchDetectedItem {
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
+  accountId?: string;
+  investmentId?: string;
+  label: string;
+  amount: number;
+  dueDate?: string;
+  billingMonth?: string;
+  confidence: 'high' | 'medium' | 'low';
+  note?: string;
+}
+
 export interface ScreenshotAnalysisResult {
   engine: 'gemini' | 'ocr' | 'manual';
   recordType: 'bank_balance' | 'card_bill';
@@ -179,6 +224,7 @@ export interface ScreenshotAnalysisResult {
     label: string;
     score: number;
   }>;
+  batchItems?: BatchDetectedItem[];
   dueDate?: string;
   billingMonth?: string;
   confidence: 'high' | 'medium' | 'low';

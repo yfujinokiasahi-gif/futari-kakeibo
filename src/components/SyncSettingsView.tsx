@@ -5,6 +5,7 @@ import {
   Download,
   KeyRound,
   Landmark,
+  Mail,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -47,7 +48,104 @@ interface SyncSettingsViewProps {
   onResetToDemo: () => void;
   onResetToBlank: () => void;
   onImportJson: (jsonText: string) => void;
+  onOpenEmailImport: () => void;
   onShowToast: (msg: string, tone?: 'success' | 'info' | 'warning' | 'error') => void;
+}
+
+function buildGasTemplate(cfg: SyncConfig): string {
+  const url = cfg.supabaseUrl.trim() || 'https://YOUR-PROJECT.supabase.co';
+  const key = cfg.supabaseAnonKey.trim() || 'YOUR_SUPABASE_ANON_KEY';
+  const code = cfg.syncCode.trim() || 'FUTARI-XXXXXX';
+  const pass = cfg.passcode.trim() || 'YOUR_PASSCODE';
+  return `// ふたり家計 - Gmail × GAS 請求メール自動取込 (scripts/gmail-sync.gs)
+const CONFIG = {
+  SUPABASE_URL: '${url}',
+  SUPABASE_ANON_KEY: '${key}',
+  SYNC_CODE: '${code}',
+  PASSCODE: '${pass}',
+  PROCESSED_LABEL: 'ふたり家計/取込済',
+  LOOKBACK_DAYS: 14,
+};
+
+function sha256Hex_(input) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, input, Utilities.Charset.UTF_8);
+  return bytes.map((b) => ('0' + ((b + 256) % 256).toString(16)).slice(-2)).join('');
+}
+
+function callSupabaseRpc_(fnName, payload) {
+  const res = UrlFetchApp.fetch(CONFIG.SUPABASE_URL.replace(/\\/+$/, '') + '/rest/v1/rpc/' + fnName, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + CONFIG.SUPABASE_ANON_KEY },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true,
+  });
+  return JSON.parse(res.getContentText() || '{}');
+}
+
+function parseBillingEmail_(subject, body) {
+  const text = (subject + '\\n' + body).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[：]/g, ':');
+  const dueM = text.match(/(?:口座引落予定日|お?支払(?:い)?(?:予定)?日)\\s*[:\\s]*(\\d{4})\\s*[年/-]\\s*(\\d{1,2})\\s*[月/-]\\s*(\\d{1,2})/);
+  const now = new Date();
+  const dueDate = dueM
+    ? dueM[1] + '-' + ('0' + dueM[2]).slice(-2) + '-' + ('0' + dueM[3]).slice(-2)
+    : now.getFullYear() + '-' + ('0' + (now.getMonth() + 1)).slice(-2) + '-26';
+  const items = [];
+  if (/口座引き落としの事前お知らせ|口座引落予定日|引落金額/.test(text)) {
+    const blocks = text.indexOf('◆明細') >= 0 ? text.split(/◆明細\\s*\\d*/).slice(1) : [text];
+    blocks.forEach((blk) => {
+      const mAmt = blk.match(/引落金額\\s*:\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
+      const mC = blk.match(/内容\\s*:\\s*([^\\r\\n]+)/);
+      if (!mAmt) return;
+      const amount = Number(mAmt[1].replace(/,/g, ''));
+      const payee = mC ? mC[1].trim() : '口座引き落とし';
+      const accId = /dカード|ドコモ|nttファイナンス/i.test(payee) ? 'acc-dcard-wife' : 'acc-olive-card';
+      if (amount > 0) items.push({ accountId: accId, amount: amount, dueDate: dueDate, note: 'GAS自動取込(' + payee + ')' });
+    });
+  } else if (/dカード|ドコモ/i.test(text) && /請求|支払/.test(text)) {
+    const cleaned = text.split(/\\r?\\n/).filter((l) => !/ポイント|pt\\b/i.test(l)).join('\\n');
+    const mAmt = cleaned.match(/(?:請求|支払)[金額予定]*\\s*[:]?\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
+    if (mAmt) items.push({ accountId: 'acc-dcard-wife', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, note: 'GAS自動取込(dカード)' });
+  } else if (/vpass|三井住友カード|olive/i.test(text) && /請求|支払/.test(text)) {
+    const mAmt = text.match(/(?:お?支払(?:い)?(?:予定)?金額|ご?請求金額)\\s*[:]?\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
+    if (mAmt) items.push({ accountId: 'acc-olive-card', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, note: 'GAS自動取込(Vpass)' });
+  }
+  return items;
+}
+
+function syncBillingEmailsToSupabase() {
+  const label = GmailApp.getUserLabelByName(CONFIG.PROCESSED_LABEL) || GmailApp.createLabel(CONFIG.PROCESSED_LABEL);
+  const query = '(from:SMBC_service@dn.smbc.co.jp OR subject:口座引き落としの事前お知らせ OR subject:dカード OR subject:Vpass) -label:"' + CONFIG.PROCESSED_LABEL + '" newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
+  const threads = GmailApp.search(query, 0, 20);
+  const parsed = [];
+  threads.forEach((th) => {
+    const msg = th.getMessages().pop();
+    const hits = parseBillingEmail_(msg.getSubject(), msg.getPlainBody());
+    hits.forEach((h) => parsed.push({ hit: h, thread: th }));
+  });
+  if (parsed.length === 0) return;
+  const cleanCode = CONFIG.SYNC_CODE.toUpperCase().trim();
+  const hash = sha256Hex_(cleanCode + ':' + CONFIG.PASSCODE);
+  const pull = callSupabaseRpc_('sync_pull_household', { p_sync_code: cleanCode, p_passcode_hash: hash });
+  if (!pull.ok || !pull.state) throw new Error('Supabase pull failed: ' + pull.error);
+  const st = pull.state;
+  st.cardBills = st.cardBills || [];
+  const nowIso = new Date().toISOString();
+  parsed.forEach(({ hit, thread }) => {
+    const bm = hit.dueDate.slice(0, 7);
+    const idx = st.cardBills.findIndex((b) => b.accountId === hit.accountId && b.billingMonth === bm && b.status === 'scheduled');
+    if (idx >= 0) {
+      st.cardBills[idx].amount = hit.amount; st.cardBills[idx].dueDate = hit.dueDate;
+      st.cardBills[idx].source = 'email'; st.cardBills[idx].note = hit.note; st.cardBills[idx].updatedAt = nowIso;
+    } else {
+      st.cardBills.push({ id: 'bill-gas-' + Date.now() + '-' + Math.floor(Math.random() * 1000), accountId: hit.accountId, billingMonth: bm, amount: hit.amount, dueDate: hit.dueDate, status: 'scheduled', recordedBy: 'husband', source: 'email', note: hit.note, updatedAt: nowIso });
+    }
+    thread.addLabel(label);
+  });
+  st.updatedAt = nowIso;
+  const push = callSupabaseRpc_('sync_push_household', { p_sync_code: cleanCode, p_passcode_hash: hash, p_state: st, p_expected_version: pull.version });
+  if (!push.ok) throw new Error('Supabase push failed: ' + push.error);
+}`;
 }
 
 export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
@@ -66,8 +164,10 @@ export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
   onResetToDemo,
   onResetToBlank,
   onImportJson,
+  onOpenEmailImport,
   onShowToast,
 }) => {
+  const [showGasPreview, setShowGasPreview] = useState(false);
   const [supabaseUrl, setSupabaseUrl] = useState(prefs.syncConfig.supabaseUrl);
   const [supabaseAnonKey, setSupabaseAnonKey] = useState(prefs.syncConfig.supabaseAnonKey);
   const [syncCode, setSyncCode] = useState(prefs.syncConfig.syncCode || generateSyncCode());
@@ -555,6 +655,84 @@ export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
             </button>
           </div>
         </form>
+      </section>
+
+      {/* 3.5 Gmail × GAS Billing Email Auto-Sync */}
+      <section id="gas-sync-card" className="card">
+        <div className="card-header">
+          <h3 className="card-title">
+            <Mail size={18} />
+            請求メール自動取込（Gmail × GAS 連携・完全無料）
+          </h3>
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            onClick={onOpenEmailImport}
+          >
+            メール本文を手動取込
+          </button>
+        </div>
+
+        <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: '0 0 10px' }}>
+          三井住友銀行の「口座引き落としの事前お知らせ」、Vpass、dカード GOLD のメールから、Google Apps Script（無料）を使って毎日自動で請求予定を反映できます。
+        </p>
+
+        <ol style={{ fontSize: 13, color: 'var(--ink-primary)', paddingLeft: 20, margin: '0 0 12px', lineHeight: 1.7 }}>
+          <li>
+            <strong>Yahoo!メール等をご利用の場合:</strong> Gmail の「設定 → アカウントとインポート → 他のアカウントのメールを確認（POP3）」またはメール転送で、請求通知メールを Gmail に届くようにします。
+          </li>
+          <li>
+            上の「夫婦間クラウド同期（Supabase）」を設定しておくと、下のコピーボタンに <code>SYNC_CODE</code> と合言葉（<code>PASSCODE</code>）が自動入力されます。
+          </li>
+          <li>
+            <a href="https://script.google.com" target="_blank" rel="noreferrer">script.google.com</a> で新しいプロジェクトを作成し、下のスクリプトを貼り付けて保存します（詳細版はリポジトリの <code>scripts/gmail-sync.gs</code>）。
+          </li>
+          <li>
+            左メニューの時計アイコン（トリガー）から <code>syncBillingEmailsToSupabase</code> を「時間主導型・日付ベース・毎日午前8〜9時」に設定すると完全自動化できます。
+          </li>
+        </ol>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+          <button
+            id="copy-gas-script-btn"
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => {
+              const script = buildGasTemplate(prefs.syncConfig);
+              if (navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(script);
+              }
+              onShowToast('GASスクリプトをコピーしました（script.google.com に貼り付けてください）');
+            }}
+          >
+            <Copy size={14} />
+            GAS 自動同期スクリプトをコピー
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowGasPreview((v) => !v)}
+          >
+            {showGasPreview ? 'コードを隠す' : 'コードを表示'}
+          </button>
+        </div>
+
+        {showGasPreview && (
+          <pre
+            style={{
+              marginTop: 12,
+              padding: 12,
+              borderRadius: 10,
+              background: '#1E2421',
+              color: '#F3F6F4',
+              fontSize: 11,
+              overflowX: 'auto',
+              maxHeight: 280,
+            }}
+          >
+            {buildGasTemplate(prefs.syncConfig)}
+          </pre>
+        )}
       </section>
 
       {/* 4. Backup & Reset */}

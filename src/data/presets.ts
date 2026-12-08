@@ -6,6 +6,8 @@ import {
   CategoryId,
   FixedCostTemplate,
   HouseholdState,
+  InvestmentAsset,
+  InvestmentSnapshot,
   MonthlyBudget,
   Transaction,
 } from '../types/kakeibo';
@@ -179,6 +181,79 @@ function nextUpcomingDueDate(base: Date, paymentDay: number): { dueDate: string;
   return { dueDate, billingMonth };
 }
 
+export function createDefaultInvestments(ts = '2026-01-01T00:00:00.000Z'): InvestmentAsset[] {
+  return [
+    {
+      id: 'inv-demo-stock-1',
+      category: 'stock',
+      name: 'トヨタ自動車',
+      ticker: '7203',
+      shares: 100,
+      owner: 'husband',
+      broker: 'SBI証券',
+      currentValue: 295000,
+      costBasis: 250000,
+      isActive: true,
+      note: '特定口座（日本株）',
+      updatedAt: ts,
+    },
+    {
+      id: 'inv-demo-stock-2',
+      category: 'stock',
+      name: 'NTT（日本電信電話）',
+      ticker: '9432',
+      shares: 1500,
+      owner: 'husband',
+      broker: 'SBI証券',
+      currentValue: 234000,
+      costBasis: 210000,
+      isActive: true,
+      note: '特定口座（日本株）',
+      updatedAt: ts,
+    },
+    {
+      id: 'inv-demo-stock-3',
+      category: 'stock',
+      name: '三菱UFJフィナンシャルG',
+      ticker: '8306',
+      shares: 200,
+      owner: 'husband',
+      broker: 'SBI証券',
+      currentValue: 366000,
+      costBasis: 280000,
+      isActive: true,
+      note: '特定口座（日本株）',
+      updatedAt: ts,
+    },
+    {
+      id: 'inv-demo-nisa',
+      category: 'nisa',
+      name: 'SBI証券 NISA（投資信託）',
+      owner: 'husband',
+      broker: 'SBI証券',
+      currentValue: 1120000,
+      costBasis: 960000,
+      monthlyContribution: 50000,
+      isActive: true,
+      note: 'つみたて投資枠（毎月5万円）',
+      updatedAt: ts,
+    },
+    {
+      id: 'inv-demo-ideco',
+      category: 'ideco',
+      name: 'SBI iDeCo（SBIベネフィット）',
+      owner: 'husband',
+      broker: 'SBIベネフィット',
+      currentValue: 645000,
+      costBasis: 552000,
+      monthlyContribution: 23000,
+      isActive: true,
+      note: '個人型確定拠出年金（毎月2.3万円）',
+      updatedAt: ts,
+    },
+  ];
+}
+
 export function createBlankHouseholdState(now = new Date()): HouseholdState {
   const ts = now.toISOString();
   return {
@@ -189,6 +264,8 @@ export function createBlankHouseholdState(now = new Date()): HouseholdState {
     fixedCosts: [],
     transactions: [],
     budgets: createDefaultBudgets(ts),
+    investments: [],
+    investmentSnapshots: [],
     deletedIds: {},
     updatedAt: ts,
   };
@@ -480,6 +557,69 @@ export function createDemoHouseholdState(now = new Date()): HouseholdState {
     },
   ];
 
+  const investments = createDefaultInvestments(ts);
+  const investmentHistorySeries: Array<{
+    investmentId: string;
+    values: number[];
+  }> = [
+    {
+      investmentId: 'inv-demo-stock-1',
+      values: [
+        198000, 204000, 210000, 215000, 222000, 228000, 234000, 230000, 238000, 242000, 248000, 252000,
+        256000, 260000, 265000, 268000, 272000, 275000, 278000, 282000, 286000, 289000, 292000, 295000,
+      ],
+    },
+    {
+      investmentId: 'inv-demo-stock-2',
+      values: [
+        182000, 185000, 188000, 192000, 195000, 198000, 201000, 204000, 206000, 209000, 211000, 214000,
+        216000, 218000, 220000, 221000, 223000, 225000, 227000, 228000, 230000, 231000, 233000, 234000,
+      ],
+    },
+    {
+      investmentId: 'inv-demo-stock-3',
+      values: [
+        225000, 232000, 240000, 248000, 255000, 262000, 270000, 275000, 282000, 288000, 295000, 302000,
+        308000, 315000, 322000, 328000, 334000, 340000, 345000, 350000, 354000, 358000, 362000, 366000,
+      ],
+    },
+    {
+      investmentId: 'inv-demo-nisa',
+      values: [
+        410000, 440000, 470000, 502000, 535000, 568000, 600000, 632000, 664000, 696000, 728000, 760000,
+        792000, 824000, 856000, 888000, 920000, 952000, 982000, 1012000, 1040000, 1068000, 1095000, 1120000,
+      ],
+    },
+    {
+      investmentId: 'inv-demo-ideco',
+      values: [
+        280000, 295000, 310000, 325000, 340000, 356000, 372000, 388000, 404000, 420000, 436000, 452000,
+        468000, 484000, 500000, 516000, 532000, 548000, 564000, 580000, 596000, 612000, 628000, 645000,
+      ],
+    },
+  ];
+
+  const investmentSnapshots: InvestmentSnapshot[] = [];
+  investmentHistorySeries.forEach((series) => {
+    const lastIdx = series.values.length - 1;
+    series.values.forEach((value, idx) => {
+      const monthOffset = idx - lastIdx;
+      const iso =
+        monthOffset === 0
+          ? new Date(now.getTime() - 1000 * 60 * 60 * 2).toISOString()
+          : formatDateInMonth(now, monthOffset, 25);
+      investmentSnapshots.push({
+        id: `inv-snap-demo-${series.investmentId}-${idx}`,
+        investmentId: series.investmentId,
+        value,
+        recordedAt: iso,
+        recordedBy: 'husband',
+        source: idx === lastIdx ? 'screenshot_ai' : 'seed',
+        updatedAt: iso,
+      });
+    });
+  });
+
   return {
     coupleNames: { husband: '私', wife: '妻' },
     accounts,
@@ -488,6 +628,8 @@ export function createDemoHouseholdState(now = new Date()): HouseholdState {
     fixedCosts,
     transactions,
     budgets: createDefaultBudgets(ts),
+    investments,
+    investmentSnapshots,
     deletedIds: {},
     updatedAt: ts,
   };

@@ -13,6 +13,7 @@ export const App: React.FC = () => {
   const store = useHouseholdStore();
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [screenshotModalOpen, setScreenshotModalOpen] = useState(false);
+  const [screenshotModalTab, setScreenshotModalTab] = useState<'screenshot' | 'email'>('screenshot');
   const [screenshotPreselectId, setScreenshotPreselectId] = useState<string | undefined>(
     undefined,
   );
@@ -25,6 +26,13 @@ export const App: React.FC = () => {
 
   const openScreenshot = (accountId?: string) => {
     setScreenshotPreselectId(accountId);
+    setScreenshotModalTab('screenshot');
+    setScreenshotModalOpen(true);
+  };
+
+  const openEmailImport = () => {
+    setScreenshotPreselectId(undefined);
+    setScreenshotModalTab('email');
     setScreenshotModalOpen(true);
   };
 
@@ -57,12 +65,16 @@ export const App: React.FC = () => {
           <AccountsBillsView
             state={store.state}
             onOpenScreenshot={openScreenshot}
+            onOpenEmailImport={openEmailImport}
             onOpenManualModal={(mode, accountId, amount, dueDate) =>
               setManualModal({ mode, accountId, amount, dueDate })
             }
             onMarkCardBillPaid={store.markCardBillPaid}
             onDeleteSnapshot={store.deleteSnapshot}
             onUpdateAccount={store.updateAccount}
+            onAddInvestment={store.addInvestment}
+            onUpdateInvestment={store.updateInvestment}
+            onDeleteInvestment={store.deleteInvestment}
           />
         )}
 
@@ -96,6 +108,7 @@ export const App: React.FC = () => {
             onResetToDemo={store.resetToDemo}
             onResetToBlank={store.resetToBlank}
             onImportJson={store.importJsonState}
+            onOpenEmailImport={openEmailImport}
             onShowToast={store.showToast}
           />
         )}
@@ -103,11 +116,14 @@ export const App: React.FC = () => {
 
       {screenshotModalOpen && (
         <ScreenshotModal
+          key={screenshotModalTab}
           accounts={store.state.accounts}
+          investments={store.state.investments ?? []}
           coupleNames={store.state.coupleNames}
           activeMember={store.prefs.activeMember}
           geminiApiKey={store.prefs.geminiApiKey}
           preselectedAccountId={screenshotPreselectId}
+          initialTab={screenshotModalTab}
           onClose={() => setScreenshotModalOpen(false)}
           onApplyItems={store.applyBatchScreenshotResults}
           onOpenAiSettings={() => setActiveTab('sync')}

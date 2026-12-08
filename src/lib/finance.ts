@@ -6,6 +6,8 @@ import {
   CardBill,
   CategoryId,
   FixedCostTemplate,
+  InvestmentAsset,
+  InvestmentSnapshot,
   MonthlyBudget,
   MonthlySummary,
   MemberRole,
@@ -284,10 +286,12 @@ export function buildBalanceHistorySeries(
         }
       }
       perAccount[bank.id] = bal;
-      total += bal;
-      if (bank.owner === 'husband') husbandTotal += bal;
-      else if (bank.owner === 'wife') wifeTotal += bal;
-      else sharedTotal += bal;
+      if (!bank.excludeFromTotal) {
+        total += bal;
+        if (bank.owner === 'husband') husbandTotal += bal;
+        else if (bank.owner === 'wife') wifeTotal += bal;
+        else sharedTotal += bal;
+      }
     }
 
     points.push({
@@ -314,7 +318,9 @@ export function formatPercentSigned(pct: number | null): string {
 }
 
 function getTargetAccountIds(accounts: Account[], target: string): Set<string> {
-  const activeBanks = accounts.filter((a) => a.type === 'bank' && a.isActive);
+  const activeBanks = accounts.filter(
+    (a) => a.type === 'bank' && a.isActive && !a.excludeFromTotal,
+  );
   if (target === 'total') return new Set(activeBanks.map((a) => a.id));
   if (target === 'husband') {
     return new Set(activeBanks.filter((a) => a.owner === 'husband').map((a) => a.id));
@@ -332,6 +338,21 @@ function getEarliestSnapshotTs(snapshots: BalanceSnapshot[], accountIds: Set<str
   let minTs: number | null = null;
   for (const s of snapshots) {
     if (!accountIds.has(s.accountId)) continue;
+    const t = new Date(s.recordedAt).getTime();
+    if (!Number.isNaN(t) && (minTs === null || t < minTs)) {
+      minTs = t;
+    }
+  }
+  return minTs;
+}
+
+function getEarliestInvestmentTs(
+  snapshots: InvestmentSnapshot[],
+  investmentIds: Set<string>,
+): number | null {
+  let minTs: number | null = null;
+  for (const s of snapshots) {
+    if (!investmentIds.has(s.investmentId)) continue;
     const t = new Date(s.recordedAt).getTime();
     if (!Number.isNaN(t) && (minTs === null || t < minTs)) {
       minTs = t;
@@ -438,7 +459,9 @@ export function calculateYoYOverview(
   const lastYearPt = series[0];
   const currentPt = series[12];
   const lastYearEndTs = getMonthEndTs(lastYearPt.month);
-  const activeBanks = accounts.filter((a) => a.type === 'bank' && a.isActive);
+  const activeBanks = accounts.filter(
+    (a) => a.type === 'bank' && a.isActive && !a.excludeFromTotal,
+  );
 
   const computeOwnerYoY = (owner: 'husband' | 'wife', current: number, lastYearVal: number) => {
     const ids = new Set(activeBanks.filter((a) => a.owner === owner).map((a) => a.id));
@@ -491,6 +514,350 @@ export function calculateYoYOverview(
     wife: computeOwnerYoY('wife', currentPt.wifeTotal, lastYearPt.wifeTotal),
     accounts: accountSummaries,
   };
+}
+
+export interface InvestmentCategorySummary {
+  count: number;
+  value: number;
+  costBasis: number;
+  gain: number;
+  gainPct: number | null;
+  monthlyContribution: number;
+}
+
+export interface InvestmentOverview {
+  totalValue: number;
+  totalCostBasis: number;
+  totalGain: number;
+  totalGainPct: number | null;
+  monthlyContributionTotal: number;
+  byCategory: {
+    stock: InvestmentCategorySummary;
+    nisa: InvestmentCategorySummary;
+    ideco: InvestmentCategorySummary;
+  };
+}
+
+export function calculateInvestmentOverview(investments: InvestmentAsset[]): InvestmentOverview {
+  const active = investments.filter((inv) => inv.isActive);
+
+  const summarize = (list: InvestmentAsset[]): InvestmentCategorySummary => {
+    let value = 0;
+    let costBasis = 0;
+    let monthlyContribution = 0;
+    for (const inv of list) {
+      value += inv.currentValue;
+      costBasis += inv.costBasis;
+      monthlyContribution += inv.monthlyContribution ?? 0;
+    }
+    const gain = value - costBasis;
+    const gainPct = costBasis > 0 ? Math.round((gain / costBasis) * 1000) / 10 : null;
+    return {
+      count: list.length,
+      value,
+      costBasis,
+      gain,
+      gainPct,
+      monthlyContribution,
+    };
+  };
+
+  const stock = summarize(active.filter((i) => i.category === 'stock'));
+  const nisa = summarize(active.filter((i) => i.category === 'nisa'));
+  const ideco = summarize(active.filter((i) => i.category === 'ideco'));
+  const all = summarize(active);
+
+  return {
+    totalValue: all.value,
+    totalCostBasis: all.costBasis,
+    totalGain: all.gain,
+    totalGainPct: all.gainPct,
+    monthlyContributionTotal: all.monthlyContribution,
+    byCategory: { stock, nisa, ideco },
+  };
+}
+
+export interface InvestmentHistoryPoint {
+  month: string;
+  label: string;
+  fullLabel: string;
+  total: number;
+  stockTotal: number;
+  nisaTotal: number;
+  idecoTotal: number;
+}
+
+export function buildInvestmentHistorySeries(
+  investments: InvestmentAsset[],
+  investmentSnapshots: InvestmentSnapshot[],
+  monthsCount = 12,
+  now = new Date(),
+): InvestmentHistoryPoint[] {
+  const active = investments.filter((inv) => inv.isActive);
+  const byInv = new Map<string, InvestmentSnapshot[]>();
+  for (const inv of active) {
+    byInv.set(
+      inv.id,
+      investmentSnapshots
+        .filter((s) => s.investmentId === inv.id)
+        .sort((a, b) => new Date(a.recordedAt).getTime() - new Date(b.recordedAt).getTime()),
+    );
+  }
+
+  const points: InvestmentHistoryPoint[] = [];
+  for (let i = monthsCount - 1; i >= 0; i--) {
+    const monthStart = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const monthEnd = new Date(monthStart.getFullYear(), monthStart.getMonth() + 1, 0, 23, 59, 59, 999);
+    const monthKey = `${monthStart.getFullYear()}-${String(monthStart.getMonth() + 1).padStart(2, '0')}`;
+    const mNum = monthStart.getMonth() + 1;
+    const isFirstPoint = i === monthsCount - 1;
+    const label =
+      monthsCount > 6 && (mNum === 1 || isFirstPoint)
+        ? `${String(monthStart.getFullYear()).slice(2)}/${mNum}月`
+        : `${mNum}月`;
+    const fullLabel = `${monthStart.getFullYear()}年${mNum}月`;
+
+    let total = 0;
+    let stockTotal = 0;
+    let nisaTotal = 0;
+    let idecoTotal = 0;
+
+    for (const inv of active) {
+      const list = byInv.get(inv.id) ?? [];
+      let val = 0;
+      if (list.length === 0) {
+        val = i === 0 ? inv.currentValue : 0;
+      } else {
+        for (const snap of list) {
+          if (new Date(snap.recordedAt).getTime() <= monthEnd.getTime()) {
+            val = snap.value;
+          }
+        }
+      }
+      total += val;
+      if (inv.category === 'stock') stockTotal += val;
+      else if (inv.category === 'nisa') nisaTotal += val;
+      else idecoTotal += val;
+    }
+
+    points.push({
+      month: monthKey,
+      label,
+      fullLabel,
+      total,
+      stockTotal,
+      nisaTotal,
+      idecoTotal,
+    });
+  }
+
+  return points;
+}
+
+export interface CombinedAssetHistoryPoint {
+  month: string;
+  label: string;
+  fullLabel: string;
+  bankTotal: number;
+  investmentTotal: number;
+  grandTotal: number;
+  stockTotal: number;
+  nisaTotal: number;
+  idecoTotal: number;
+  husbandBankTotal: number;
+  wifeBankTotal: number;
+}
+
+export function buildCombinedAssetHistorySeries(
+  accounts: Account[],
+  snapshots: BalanceSnapshot[],
+  investments: InvestmentAsset[],
+  investmentSnapshots: InvestmentSnapshot[],
+  monthsCount = 12,
+  now = new Date(),
+): CombinedAssetHistoryPoint[] {
+  const bankSeries = buildBalanceHistorySeries(accounts, snapshots, monthsCount, now);
+  const invSeries = buildInvestmentHistorySeries(investments, investmentSnapshots, monthsCount, now);
+
+  return bankSeries.map((b, idx) => {
+    const inv = invSeries[idx];
+    return {
+      month: b.month,
+      label: b.label,
+      fullLabel: b.fullLabel,
+      bankTotal: b.total,
+      investmentTotal: inv.total,
+      grandTotal: b.total + inv.total,
+      stockTotal: inv.stockTotal,
+      nisaTotal: inv.nisaTotal,
+      idecoTotal: inv.idecoTotal,
+      husbandBankTotal: b.husbandTotal,
+      wifeBankTotal: b.wifeTotal,
+    };
+  });
+}
+
+export interface CombinedYoYOverview {
+  grandTotal: {
+    current: number;
+    lastYear: number | null;
+    diff: number | null;
+    diffPct: number | null;
+  };
+  bankTotal: {
+    current: number;
+    lastYear: number | null;
+    diff: number | null;
+    diffPct: number | null;
+  };
+  investmentTotal: {
+    current: number;
+    lastYear: number | null;
+    diff: number | null;
+    diffPct: number | null;
+  };
+}
+
+export function calculateCombinedYoYOverview(
+  accounts: Account[],
+  snapshots: BalanceSnapshot[],
+  investments: InvestmentAsset[],
+  investmentSnapshots: InvestmentSnapshot[],
+  now = new Date(),
+): CombinedYoYOverview {
+  const combined = buildCombinedAssetHistorySeries(
+    accounts,
+    snapshots,
+    investments,
+    investmentSnapshots,
+    13,
+    now,
+  );
+  const lastYr = combined[0];
+  const curr = combined[12];
+  const lastYearEndTs = getMonthEndTs(lastYr.month);
+
+  const activeBanks = accounts.filter(
+    (a) => a.type === 'bank' && a.isActive && !a.excludeFromTotal,
+  );
+  const bankIds = new Set(activeBanks.map((a) => a.id));
+  const earliestBank = getEarliestSnapshotTs(snapshots, bankIds);
+  const hasBankLastYear = earliestBank !== null && earliestBank <= lastYearEndTs;
+
+  const activeInvs = investments.filter((inv) => inv.isActive);
+  const invIds = new Set(activeInvs.map((inv) => inv.id));
+  const earliestInv = getEarliestInvestmentTs(investmentSnapshots, invIds);
+  const hasInvLastYear = earliestInv !== null && earliestInv <= lastYearEndTs;
+
+  const makeMetric = (current: number, lastYear: number | null) => {
+    const diff = lastYear !== null ? current - lastYear : null;
+    const diffPct =
+      lastYear !== null && lastYear > 0 && diff !== null
+        ? Math.round((diff / lastYear) * 1000) / 10
+        : null;
+    return { current, lastYear, diff, diffPct };
+  };
+
+  const bankLY = hasBankLastYear ? lastYr.bankTotal : null;
+  const invLY = hasInvLastYear ? lastYr.investmentTotal : null;
+  const hasGrandLY = hasBankLastYear || hasInvLastYear;
+  const grandLY = hasGrandLY ? (bankLY ?? 0) + (invLY ?? 0) : null;
+
+  return {
+    grandTotal: makeMetric(curr.grandTotal, grandLY),
+    bankTotal: makeMetric(curr.bankTotal, bankLY),
+    investmentTotal: makeMetric(curr.investmentTotal, invLY),
+  };
+}
+
+export function buildCombinedYoYComparisonSeries(
+  accounts: Account[],
+  snapshots: BalanceSnapshot[],
+  investments: InvestmentAsset[],
+  investmentSnapshots: InvestmentSnapshot[],
+  monthsCount = 12,
+  target = 'grand_total',
+  now = new Date(),
+): YoYComparisonPoint[] {
+  if (
+    target !== 'grand_total' &&
+    target !== 'investment_total' &&
+    target !== 'inv_stock' &&
+    target !== 'inv_nisa' &&
+    target !== 'inv_ideco'
+  ) {
+    return buildYoYComparisonSeries(accounts, snapshots, monthsCount, target, now);
+  }
+
+  const fullCombined = buildCombinedAssetHistorySeries(
+    accounts,
+    snapshots,
+    investments,
+    investmentSnapshots,
+    monthsCount + 12,
+    now,
+  );
+
+  const activeBanks = accounts.filter(
+    (a) => a.type === 'bank' && a.isActive && !a.excludeFromTotal,
+  );
+  const activeInvs = investments.filter((inv) => inv.isActive);
+  const earliestBank = getEarliestSnapshotTs(
+    snapshots,
+    new Set(activeBanks.map((a) => a.id)),
+  );
+
+  let invFilterIds: Set<string>;
+  if (target === 'inv_stock') {
+    invFilterIds = new Set(activeInvs.filter((i) => i.category === 'stock').map((i) => i.id));
+  } else if (target === 'inv_nisa') {
+    invFilterIds = new Set(activeInvs.filter((i) => i.category === 'nisa').map((i) => i.id));
+  } else if (target === 'inv_ideco') {
+    invFilterIds = new Set(activeInvs.filter((i) => i.category === 'ideco').map((i) => i.id));
+  } else {
+    invFilterIds = new Set(activeInvs.map((i) => i.id));
+  }
+  const earliestInv = getEarliestInvestmentTs(investmentSnapshots, invFilterIds);
+
+  const readVal = (p: CombinedAssetHistoryPoint): number => {
+    if (target === 'grand_total') return p.grandTotal;
+    if (target === 'investment_total') return p.investmentTotal;
+    if (target === 'inv_stock') return p.stockTotal;
+    if (target === 'inv_nisa') return p.nisaTotal;
+    return p.idecoTotal;
+  };
+
+  const result: YoYComparisonPoint[] = [];
+  for (let k = 0; k < monthsCount; k++) {
+    const prev = fullCombined[k];
+    const curr = fullCombined[k + 12];
+    const prevEndTs = getMonthEndTs(prev.month);
+    const hasPrev =
+      target === 'grand_total'
+        ? (earliestBank !== null && earliestBank <= prevEndTs) ||
+          (earliestInv !== null && earliestInv <= prevEndTs)
+        : earliestInv !== null && earliestInv <= prevEndTs;
+
+    const currentYear = readVal(curr);
+    const previousYear = hasPrev ? readVal(prev) : null;
+    const diff = previousYear !== null ? currentYear - previousYear : null;
+    const diffPct =
+      previousYear !== null && previousYear > 0 && diff !== null
+        ? Math.round((diff / previousYear) * 1000) / 10
+        : null;
+
+    result.push({
+      month: curr.month,
+      label: curr.label,
+      fullLabel: curr.fullLabel,
+      currentYear,
+      previousYear,
+      diff,
+      diffPct,
+    });
+  }
+
+  return result;
 }
 
 export function calculateMonthlySummary(

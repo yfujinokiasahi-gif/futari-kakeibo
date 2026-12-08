@@ -1,9 +1,12 @@
 import {
   Account,
   BankPresetKey,
+  BatchDetectedItem,
+  InvestmentAsset,
   MemberRole,
   ScreenshotAnalysisResult,
 } from '../types/kakeibo';
+import { parseBillingEmailText } from './emailParser';
 
 export function normalizeJapaneseNumberText(input: string): string {
   return input
@@ -270,13 +273,303 @@ export function matchAccountIdFromPreset(
   );
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractLinePositiveAmount(line: string): number | null {
+  // Remove stock/fund tickers inside parentheses e.g. (7203), (9432) and dates
+  const cleaned = line
+    .replace(/[（(][0-9A-Za-z]{4,6}[）)]/g, ' ')
+    .replace(/\d{4}[/-]\d{1,2}[/-]\d{1,2}/g, ' ')
+    .replace(/\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/g, ' ')
+    .replace(/,\s+(?=\d{3})/g, ',');
+
+  const pattern = /(?:([+\-＋−▲△])\s*)?(?:¥|\\)?\s*(\d{1,3}(?:,\d{3})+|\d{3,8})\s*(円|株|口|pt|ポイント|%|％)?/gi;
+  let match: RegExpExecArray | null;
+  let fallback: number | null = null;
+
+  while ((match = pattern.exec(cleaned)) !== null) {
+    const sign = match[1];
+    const numStr = match[2].replace(/,/g, '');
+    const unit = (match[3] ?? '').toLowerCase();
+    if (unit === '株' || unit === '口' || unit === 'pt' || unit === 'ポイント' || unit === '%' || unit === '％') {
+      continue;
+    }
+    const val = Number(numStr);
+    if (!Number.isFinite(val) || val < 100 || val > 999999999) continue;
+    // Skip signed P&L adjustments when unsigned balance exists
+    if (sign) {
+      if (fallback === null) fallback = val;
+      continue;
+    }
+    return Math.round(val);
+  }
+
+  return fallback;
+}
+
+function matchInvestmentFromLine(
+  line: string,
+  investments: InvestmentAsset[],
+): InvestmentAsset | undefined {
+  const activeInv = investments.filter((inv) => inv.isActive);
+  if (activeInv.length === 0) return undefined;
+
+  // Avoid matching bank deposit lines from 住信SBIネット銀行
+  if (/住信\s*sbi|sbi\s*ネット銀行|代表口座|ハイブリッド預金/i.test(line)) {
+    return undefined;
+  }
+
+  const compactLine = line.replace(/\s+/g, '').toLowerCase();
+
+  // 1. Ticker match (e.g. 7203, 9432, 8306)
+  for (const inv of activeInv) {
+    if (inv.ticker && new RegExp(`(?:^|[^0-9A-Za-z])${escapeRegExp(inv.ticker)}(?:$|[^0-9A-Za-z])`, 'i').test(line)) {
+      return inv;
+    }
+  }
+
+  // 2. Direct name or simplified base-name match
+  for (const inv of activeInv) {
+    const compactName = inv.name.replace(/\s+/g, '').toLowerCase();
+    if (compactName.length >= 2 && compactLine.includes(compactName)) {
+      return inv;
+    }
+    const baseName = inv.name
+      .replace(/[（(].*?[）)]/g, '')
+      .replace(/(?:ホールディングス|株式会社|投信|証券|積立|SBI)/g, '')
+      .replace(/\s+/g, '')
+      .toLowerCase();
+    if (baseName.length >= 2 && compactLine.includes(baseName)) {
+      return inv;
+    }
+  }
+
+  // 3. Category keyword fallback (NISA / iDeCo)
+  if (/ideco|イデコ|確定拠出|ベネフィット/i.test(line)) {
+    return activeInv.find((inv) => inv.category === 'ideco');
+  }
+  if (/nisa|ニーサ|つみたて|オルカン|全世界株式|e?maxis|s&p\s*500/i.test(line)) {
+    return activeInv.find((inv) => inv.category === 'nisa');
+  }
+
+  return undefined;
+}
+
+function matchAccountFromLine(
+  line: string,
+  accounts: Account[],
+  activeOwner: MemberRole,
+): Account | undefined {
+  const active = accounts.filter((a) => a.isActive);
+  if (active.length === 0) return undefined;
+
+  // Direct account name match
+  const compactLine = line.replace(/\s+/g, '').toLowerCase();
+  for (const acc of active) {
+    const compactShort = acc.shortName.replace(/\s+/g, '').toLowerCase();
+    if (compactShort.length >= 3 && compactLine.includes(compactShort)) {
+      return acc;
+    }
+  }
+
+  if (/dカード|d\s*card|ドコモ|docomo/i.test(line)) {
+    return active.find((a) => a.presetKey === 'dcard');
+  }
+  if (/vpass|olive.*クレジット|三井住友カード/i.test(line)) {
+    return active.find((a) => a.presetKey === 'olive_card');
+  }
+  if (/ゆうちょ|jp\s*bank/i.test(line)) {
+    return active.find((a) => a.presetKey === 'yucho');
+  }
+  if (/第四北越|第四銀行|北越銀行|だいし/i.test(line)) {
+    const ownerHint: MemberRole = /妻/.test(line)
+      ? 'wife'
+      : /夫/.test(line)
+        ? 'husband'
+        : activeOwner;
+    return (
+      active.find((a) => a.presetKey === 'daishi' && a.owner === ownerHint) ??
+      active.find((a) => a.presetKey === 'daishi')
+    );
+  }
+  if (/住信\s*sbi|sbi\s*ネット銀行|ネット銀行|ハイブリッド預金/i.test(line)) {
+    return active.find((a) => a.presetKey === 'sbi');
+  }
+  if (/olive|三井住友銀行|smbc/i.test(line)) {
+    const isCard = /クレジット|請求|引落|支払/.test(line);
+    return active.find((a) => a.presetKey === (isCard ? 'olive_card' : 'olive_bank'));
+  }
+
+  return undefined;
+}
+
+export function parseMultiEntryOcrText(
+  normalizedText: string,
+  accounts: Account[],
+  investments: InvestmentAsset[],
+  activeOwner: MemberRole,
+): BatchDetectedItem[] {
+  const rawLines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const items: BatchDetectedItem[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i];
+
+    // Skip aggregate total / header / limit lines
+    if (
+      /評価額合計|資産合計|残高合計|口座別|総資産|ポイント|pt\b|利用可能枠|限度額|^合計[\s:¥\\0-9,円]*$/i.test(
+        line,
+      ) &&
+      !/nisa|ideco|トヨタ|ntt|三菱|olive|第四|ゆうちょ|住信/i.test(line)
+    ) {
+      continue;
+    }
+
+    // If header contains e.g. "評価額合計 2,787,000円", skip it explicitly
+    if (/^(?:評価額)?合計\b/.test(line)) {
+      continue;
+    }
+
+    let amount = extractLinePositiveAmount(line);
+    if (amount === null && i + 1 < rawLines.length) {
+      const nextLine = rawLines[i + 1];
+      if (/^(?:¥|\\)?\s*\d[\d,]*\s*円?$/.test(nextLine)) {
+        const nextAmt = extractLinePositiveAmount(nextLine);
+        if (nextAmt !== null) {
+          line = `${line} ${nextLine}`;
+          amount = nextAmt;
+          i += 1;
+        }
+      }
+    }
+
+    if (amount === null) continue;
+
+    // 1. Check Investment matches (prefer investment when line mentions stock/NISA/iDeCo)
+    const inv = matchInvestmentFromLine(line, investments);
+    if (inv) {
+      const dedupeKey = `inv:${inv.id}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        items.push({
+          recordType: 'investment_value',
+          investmentId: inv.id,
+          label: inv.name,
+          amount,
+          confidence: 'high',
+          note: '一括読取より反映',
+        });
+      }
+      continue;
+    }
+
+    // 2. Check Account matches
+    const acc = matchAccountFromLine(line, accounts, activeOwner);
+    if (acc) {
+      const recordType = acc.type === 'credit_card' ? 'card_bill' : 'bank_balance';
+      const dedupeKey = `${recordType}:${acc.id}`;
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        items.push({
+          recordType,
+          accountId: acc.id,
+          label: acc.name,
+          amount,
+          confidence: 'high',
+          note: '一覧スクショより反映',
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
 export function parseOcrTextToBankData(
   rawText: string,
   accounts: Account[],
   activeOwner: MemberRole,
   referenceDate = new Date(),
+  investments: InvestmentAsset[] = [],
 ): ScreenshotAnalysisResult {
   const normalized = normalizeJapaneseNumberText(rawText);
+
+  // 1. Check if the screenshot is a billing email (SMBC 口座引き落としお知らせ, Vpass, dカード GOLD)
+  const looksLikeBillingEmail =
+    /口座引き落としの事前お知らせ|口座引落予定日|SMBC_service@dn\.smbc\.co\.jp/i.test(normalized) ||
+    /◆明細/.test(normalized) ||
+    (/引落金額\s*:/.test(normalized) && /内容\s*:/.test(normalized));
+
+  if (looksLikeBillingEmail) {
+    const emailParsed = parseBillingEmailText(normalized, accounts, referenceDate);
+    if (emailParsed.matched && emailParsed.items.length > 0) {
+      const first = emailParsed.items[0];
+      const matchedAcc = accounts.find((a) => a.id === first.accountId);
+      return {
+        engine: 'ocr',
+        recordType: first.recordType === 'bank_balance' ? 'bank_balance' : 'card_bill',
+        detectedPreset: matchedAcc?.presetKey ?? 'olive_card',
+        suggestedAccountId:
+          first.accountId ?? matchAccountIdFromPreset('olive_card', accounts, activeOwner),
+        amount: first.amount,
+        candidates: emailParsed.items.map((item) => ({
+          amount: item.amount,
+          label: item.label,
+          score: 12,
+        })),
+        batchItems: emailParsed.items.length >= 2 ? emailParsed.items : undefined,
+        dueDate: emailParsed.dueDate ?? first.dueDate,
+        billingMonth: first.billingMonth,
+        confidence: 'high',
+        rawText,
+        summary: emailParsed.summary,
+      };
+    }
+  }
+
+  // 2. Check multi-entry lists (Moneytree account list / SBI portfolio)
+  const multiItems = parseMultiEntryOcrText(normalized, accounts, investments, activeOwner);
+  if (
+    multiItems.length >= 2 ||
+    (multiItems.length === 1 && multiItems[0].recordType === 'investment_value')
+  ) {
+    const firstAccountItem = multiItems.find((m) => m.accountId);
+    const matchedAcc = firstAccountItem
+      ? accounts.find((a) => a.id === firstAccountItem.accountId)
+      : undefined;
+    const summaryPreview = multiItems
+      .slice(0, 3)
+      .map((m) => `${m.label} ¥${m.amount.toLocaleString('ja-JP')}`)
+      .join(' / ');
+
+    return {
+      engine: 'ocr',
+      recordType: firstAccountItem?.recordType === 'card_bill' ? 'card_bill' : 'bank_balance',
+      detectedPreset: matchedAcc?.presetKey ?? 'other',
+      suggestedAccountId:
+        firstAccountItem?.accountId ??
+        matchAccountIdFromPreset('other', accounts, activeOwner),
+      amount: multiItems[0].amount,
+      candidates: multiItems.slice(0, 6).map((item, idx) => ({
+        amount: item.amount,
+        label: item.label,
+        score: 12 - idx,
+      })),
+      batchItems: multiItems,
+      confidence: multiItems.length >= 2 ? 'high' : 'medium',
+      rawText,
+      summary: `${multiItems.length}件を一括検出（${summaryPreview}${multiItems.length > 3 ? ' …' : ''}）`,
+    };
+  }
+
+  // 3. Single account / card bill fallback
   const detection = detectBankAndKind(normalized, activeOwner);
   const candidates = extractAmountCandidates(normalized);
   const suggestedAccountId = matchAccountIdFromPreset(

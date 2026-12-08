@@ -11,10 +11,11 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import {
+  calculateCombinedYoYOverview,
+  calculateInvestmentOverview,
   calculateMonthlyAssetChange,
   calculateMonthlySummary,
   calculateWithdrawalSafety,
-  calculateYoYOverview,
   formatMonthJP,
   formatPercentSigned,
   formatRelativeTimeJP,
@@ -50,10 +51,35 @@ export const HomeView: React.FC<HomeViewProps> = ({
     [state.accounts, state.snapshots],
   );
 
-  const yoyOverview = useMemo(
-    () => calculateYoYOverview(state.accounts, state.snapshots),
-    [state.accounts, state.snapshots],
+  const invOverview = useMemo(
+    () => calculateInvestmentOverview(state.investments ?? []),
+    [state.investments],
   );
+
+  const combinedYoY = useMemo(
+    () =>
+      calculateCombinedYoYOverview(
+        state.accounts,
+        state.snapshots,
+        state.investments ?? [],
+        state.investmentSnapshots ?? [],
+      ),
+    [state.accounts, state.snapshots, state.investments, state.investmentSnapshots],
+  );
+
+  const activeInvestments = useMemo(
+    () => (state.investments ?? []).filter((inv) => inv.isActive),
+    [state.investments],
+  );
+  const stockValue = activeInvestments
+    .filter((i) => i.category === 'stock')
+    .reduce((s, i) => s + i.currentValue, 0);
+  const nisaValue = activeInvestments
+    .filter((i) => i.category === 'nisa')
+    .reduce((s, i) => s + i.currentValue, 0);
+  const idecoValue = activeInvestments
+    .filter((i) => i.category === 'ideco')
+    .reduce((s, i) => s + i.currentValue, 0);
 
   const safeties = useMemo(
     () =>
@@ -85,9 +111,22 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const warningList = safeties.filter((s) => s.status === 'warning');
 
   const activeBanksAll = state.accounts.filter((a) => a.isActive && a.type === 'bank');
-  const husbandBankCount = activeBanksAll.filter((a) => a.owner === 'husband').length;
-  const wifeBankCount = activeBanksAll.filter((a) => a.owner === 'wife').length;
-  const sharedBankCount = activeBanksAll.filter((a) => a.owner === 'shared').length;
+  const includedBanks = activeBanksAll.filter((a) => !a.excludeFromTotal);
+  const excludedBankCount = activeBanksAll.length - includedBanks.length;
+
+  const includedHusbandCount = includedBanks.filter((a) => a.owner === 'husband').length;
+  const includedWifeCount = includedBanks.filter((a) => a.owner === 'wife').length;
+  const includedSharedCount = includedBanks.filter((a) => a.owner === 'shared').length;
+
+  const includedHusbandTotal = includedBanks
+    .filter((a) => a.owner === 'husband')
+    .reduce((sum, a) => sum + (latestMap[a.id]?.balance ?? 0), 0);
+  const includedWifeTotal = includedBanks
+    .filter((a) => a.owner === 'wife')
+    .reduce((sum, a) => sum + (latestMap[a.id]?.balance ?? 0), 0);
+  const includedSharedTotal = includedBanks
+    .filter((a) => a.owner === 'shared')
+    .reduce((sum, a) => sum + (latestMap[a.id]?.balance ?? 0), 0);
 
   const bankAccounts = activeBanksAll.filter(
     (a) => ownerFilter === 'all' || a.owner === ownerFilter,
@@ -99,51 +138,54 @@ export const HomeView: React.FC<HomeViewProps> = ({
       (ownerFilter === 'all' || a.owner === ownerFilter),
   );
 
+  const grandTotal = combinedYoY.grandTotal.current;
   const husbandPct =
-    assetOverview.currentTotal > 0
-      ? Math.round((assetOverview.husbandTotal / assetOverview.currentTotal) * 100)
-      : sharedBankCount > 0
-        ? 34
-        : 50;
+    grandTotal > 0 ? Math.round((includedHusbandTotal / grandTotal) * 100) : 34;
   const wifePct =
-    assetOverview.currentTotal > 0
-      ? sharedBankCount > 0
-        ? Math.round((assetOverview.wifeTotal / assetOverview.currentTotal) * 100)
-        : 100 - husbandPct
-      : sharedBankCount > 0
-        ? 33
-        : 50;
-  const sharedPct = Math.max(0, 100 - husbandPct - wifePct);
+    grandTotal > 0 ? Math.round((includedWifeTotal / grandTotal) * 100) : 33;
+  const sharedPct =
+    grandTotal > 0 ? Math.round((includedSharedTotal / grandTotal) * 100) : 0;
+  const invPct = Math.max(0, 100 - husbandPct - wifePct - sharedPct);
 
   return (
     <div className="main-container">
-      {/* 1. Hero Household Balance Card */}
-      <section className="hero-card" aria-label="世帯合計残高">
+      {/* 1. Hero Household Total Assets Card */}
+      <section className="hero-card" aria-label="世帯総資産">
         <div className="hero-top">
           <div>
-            <div className="hero-label">夫婦の銀行口座 合計残高</div>
-            <div className="hero-amount tabular-nums">
-              {formatYen(assetOverview.currentTotal)}
+            <div className="hero-label">世帯総資産（銀行預金＋SBI投資）</div>
+            <div id="hero-grand-total" className="hero-amount tabular-nums">
+              {formatYen(grandTotal)}
             </div>
-            {(assetOverview.change !== null || yoyOverview.diff !== null) && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                {assetOverview.change !== null && (
-                  <div className="hero-delta tabular-nums">
-                    {assetOverview.change >= 0 ? <TrendingUp size={14} /> : <TrendingDown size={14} />}
-                    <span>前月末比 {formatYen(assetOverview.change, { showSign: true })}</span>
-                  </div>
-                )}
-                {yoyOverview.diff !== null && (
-                  <div id="hero-yoy-delta" className="hero-delta tabular-nums">
-                    {yoyOverview.diff >= 0 ? <TrendingUp size={14} /> : <TrendingDown size={14} />}
-                    <span>
-                      昨年同月比 {formatYen(yoyOverview.diff, { showSign: true })} (
-                      {formatPercentSigned(yoyOverview.diffPct)})
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+              {combinedYoY.grandTotal.diff !== null && (
+                <div id="hero-yoy-delta" className="hero-delta tabular-nums">
+                  {combinedYoY.grandTotal.diff >= 0 ? (
+                    <TrendingUp size={14} />
+                  ) : (
+                    <TrendingDown size={14} />
+                  )}
+                  <span>
+                    昨年同月比 {formatYen(combinedYoY.grandTotal.diff, { showSign: true })} (
+                    {formatPercentSigned(combinedYoY.grandTotal.diffPct)})
+                  </span>
+                </div>
+              )}
+              {assetOverview.change !== null && (
+                <div className="hero-delta tabular-nums">
+                  {assetOverview.change >= 0 ? <TrendingUp size={14} /> : <TrendingDown size={14} />}
+                  <span>前月末比（銀行） {formatYen(assetOverview.change, { showSign: true })}</span>
+                </div>
+              )}
+            </div>
+            <div
+              className="tabular-nums"
+              style={{ fontSize: 12, opacity: 0.9, marginTop: 8, display: 'flex', flexWrap: 'wrap', gap: 12 }}
+            >
+              <span>銀行預金合計: {formatYen(combinedYoY.bankTotal.current)}</span>
+              <span>SBI投資合計: {formatYen(combinedYoY.investmentTotal.current)}</span>
+              {excludedBankCount > 0 && <span>（集計除外 {excludedBankCount}口座）</span>}
+            </div>
           </div>
 
           <button
@@ -153,33 +195,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
             onClick={() => onOpenScreenshot()}
           >
             <Camera size={16} />
-            スクショで残高更新
+            スクショ・メールで更新
           </button>
         </div>
 
         <div className="hero-split-bar" aria-hidden="true">
           <div className="hero-split-husband" style={{ width: `${husbandPct}%` }} />
           <div className="hero-split-wife" style={{ width: `${wifePct}%` }} />
-          {sharedBankCount > 0 && (
+          {includedSharedCount > 0 && (
             <div style={{ width: `${sharedPct}%`, background: '#88C49B', height: '100%' }} />
+          )}
+          {invPct > 0 && (
+            <div style={{ width: `${invPct}%`, background: '#9B8CE8', height: '100%' }} />
           )}
         </div>
 
         <div className="hero-split-legend">
           <span className="legend-item tabular-nums">
             <span className="legend-dot" style={{ background: '#67B7C7' }} />
-            {state.coupleNames.husband}（{husbandBankCount}口座）: {formatYen(assetOverview.husbandTotal)}
+            {state.coupleNames.husband}預金（{includedHusbandCount}口座）: {formatYen(includedHusbandTotal)}
           </span>
           <span className="legend-item tabular-nums">
             <span className="legend-dot" style={{ background: '#E8967A' }} />
-            {state.coupleNames.wife}（{wifeBankCount}口座）: {formatYen(assetOverview.wifeTotal)}
+            {state.coupleNames.wife}預金（{includedWifeCount}口座）: {formatYen(includedWifeTotal)}
           </span>
-          {sharedBankCount > 0 && (
+          {includedSharedCount > 0 && (
             <span className="legend-item tabular-nums">
               <span className="legend-dot" style={{ background: '#88C49B' }} />
-              共通（{sharedBankCount}口座）: {formatYen(assetOverview.sharedTotal)}
+              共通預金（{includedSharedCount}口座）: {formatYen(includedSharedTotal)}
             </span>
           )}
+          <span className="legend-item tabular-nums">
+            <span className="legend-dot" style={{ background: '#9B8CE8' }} />
+            SBI投資（{activeInvestments.length}件）: {formatYen(invOverview.totalValue)}
+          </span>
         </div>
       </section>
 
@@ -279,6 +328,63 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </section>
       )}
 
+      {/* 2.5 SBI Securities & Investments Summary */}
+      <section id="home-sbi-summary-card" className="card" aria-label="SBI証券・投資サマリー">
+        <div className="card-header">
+          <h2 className="card-title">SBI証券・投資（個別株・NISA・iDeCo）</h2>
+          <button
+            type="button"
+            className="btn btn-xs btn-secondary"
+            onClick={() => onNavigate('accounts')}
+          >
+            銘柄管理・詳細 <ArrowRight size={13} />
+          </button>
+        </div>
+
+        <div className="kpi-grid">
+          <div className="kpi-box">
+            <div className="kpi-label">SBI投資 評価額合計</div>
+            <div className="kpi-value tabular-nums">{formatYen(invOverview.totalValue)}</div>
+          </div>
+          <div className="kpi-box">
+            <div className="kpi-label">評価損益</div>
+            <div
+              className="kpi-value tabular-nums"
+              style={{ color: invOverview.totalGain >= 0 ? 'var(--safe)' : 'var(--danger)' }}
+            >
+              {formatYen(invOverview.totalGain, { showSign: true })}（
+              {formatPercentSigned(invOverview.totalGainPct)}）
+            </div>
+          </div>
+          <div className="kpi-box">
+            <div className="kpi-label">毎月積立（NISA / iDeCo）</div>
+            <div className="kpi-value tabular-nums">
+              {formatYen(invOverview.monthlyContributionTotal)}
+              <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-secondary)' }}> / 月</span>
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 8,
+            marginTop: 12,
+          }}
+        >
+          <span className="pill pill-neutral tabular-nums">
+            個別株: {formatYen(stockValue)}
+          </span>
+          <span className="pill pill-safe tabular-nums">
+            NISA: {formatYen(nisaValue)}
+          </span>
+          <span className="pill pill-husband tabular-nums">
+            iDeCo: {formatYen(idecoValue)}
+          </span>
+        </div>
+      </section>
+
       {/* 3. Bank Accounts Overview */}
       <section className="card">
         <div className="card-header">
@@ -329,6 +435,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <div
                 key={acc.id}
                 className={`account-card ${safety?.status === 'danger' ? 'danger-border' : ''}`}
+                style={acc.excludeFromTotal ? { opacity: 0.85 } : undefined}
               >
                 <div>
                   <div className="account-card-head">
@@ -344,6 +451,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       {formatYen(info?.balance ?? 0)}
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                      {acc.excludeFromTotal && (
+                        <span
+                          className="pill pill-neutral"
+                          title="総資産の合計には含めず、引落チェックのみ監視中"
+                        >
+                          集計除外
+                        </span>
+                      )}
                       {safety?.status === 'danger' && (
                         <span className="pill pill-danger tabular-nums">
                           引落 {formatYen(safety.shortfallAmount)} 不足

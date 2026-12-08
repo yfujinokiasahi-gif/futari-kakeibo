@@ -25,6 +25,9 @@ import {
   FixedCostTemplate,
   HouseholdState,
   InputSource,
+  InvestmentAsset,
+  InvestmentCategory,
+  InvestmentSnapshot,
   LocalPreferences,
   MemberRole,
   Owner,
@@ -39,8 +42,9 @@ function makeId(prefix: string): string {
 }
 
 export interface BatchScreenshotInputItem {
-  recordType: 'bank_balance' | 'card_bill';
-  accountId: string;
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
+  accountId?: string;
+  investmentId?: string;
   amount: number;
   source: InputSource;
   dueDate?: string;
@@ -456,12 +460,34 @@ export function useHouseholdStore() {
       const recordedBy = prefsRef.current.activeMember;
 
       commitState((prev) => {
-        let nextSnapshots = [...prev.snapshots];
-        let nextBills = [...prev.cardBills];
+        const nextSnapshots = [...prev.snapshots];
+        const nextBills = [...prev.cardBills];
+        const nextInvestments = [...(prev.investments ?? [])];
+        const nextInvSnapshots = [...(prev.investmentSnapshots ?? [])];
 
         for (const item of items) {
           const cleanAmount = Math.max(0, Math.round(item.amount));
-          if (item.recordType === 'bank_balance') {
+          if (item.recordType === 'investment_value' && item.investmentId) {
+            const idx = nextInvestments.findIndex((inv) => inv.id === item.investmentId);
+            if (idx >= 0) {
+              nextInvestments[idx] = {
+                ...nextInvestments[idx],
+                currentValue: cleanAmount,
+                updatedAt: nowIso,
+              };
+            }
+            nextInvSnapshots.push({
+              id: makeId('isnap'),
+              investmentId: item.investmentId,
+              value: cleanAmount,
+              costBasis: idx >= 0 ? nextInvestments[idx].costBasis : undefined,
+              recordedAt: nowIso,
+              recordedBy,
+              source: item.source,
+              note: item.note ?? '一括読取より評価額を更新',
+              updatedAt: nowIso,
+            });
+          } else if (item.recordType === 'bank_balance' && item.accountId) {
             nextSnapshots.push({
               id: makeId('snap'),
               accountId: item.accountId,
@@ -472,7 +498,7 @@ export function useHouseholdStore() {
               note: item.note ?? 'スクリーンショットより登録',
               updatedAt: nowIso,
             });
-          } else {
+          } else if (item.recordType === 'card_bill' && item.accountId) {
             const cardAcc = prev.accounts.find((a) => a.id === item.accountId);
             const fallbackDay = cardAcc?.paymentDay ?? 10;
             const now = new Date();
@@ -521,10 +547,17 @@ export function useHouseholdStore() {
           ...prev,
           snapshots: nextSnapshots,
           cardBills: nextBills,
+          investments: nextInvestments,
+          investmentSnapshots: nextInvSnapshots,
         };
       });
 
-      showToast(`${items.length}件のスクショ内容を反映しました`);
+      const hasEmail = items.some((i) => i.source === 'email');
+      showToast(
+        hasEmail
+          ? `${items.length}件の請求メール明細を反映しました`
+          : `${items.length}件の取込内容を反映しました`,
+      );
     },
     [commitState, showToast],
   );
@@ -716,6 +749,149 @@ export function useHouseholdStore() {
     [commitState, showToast],
   );
 
+  const addInvestment = useCallback(
+    (input: {
+      category: InvestmentCategory;
+      name: string;
+      ticker?: string;
+      shares?: number;
+      owner: Owner;
+      broker?: string;
+      currentValue: number;
+      costBasis: number;
+      monthlyContribution?: number;
+      note?: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const recordedBy = prefsRef.current.activeMember;
+      const cleanVal = Math.max(0, Math.round(input.currentValue));
+      const cleanCost = Math.max(0, Math.round(input.costBasis));
+      const cleanMonthly =
+        typeof input.monthlyContribution === 'number' && input.monthlyContribution > 0
+          ? Math.round(input.monthlyContribution)
+          : undefined;
+      const defaultBroker =
+        input.category === 'ideco' ? 'SBIベネフィット（iDeCo）' : 'SBI証券';
+
+      const inv: InvestmentAsset = {
+        id: makeId('inv'),
+        category: input.category,
+        name: input.name.trim(),
+        ticker: input.ticker?.trim() || undefined,
+        shares: typeof input.shares === 'number' && input.shares > 0 ? input.shares : undefined,
+        owner: input.owner,
+        broker: input.broker?.trim() || defaultBroker,
+        currentValue: cleanVal,
+        costBasis: cleanCost,
+        monthlyContribution: cleanMonthly,
+        isActive: true,
+        note: input.note?.trim() || undefined,
+        updatedAt: nowIso,
+      };
+      const snap: InvestmentSnapshot = {
+        id: makeId('isnap'),
+        investmentId: inv.id,
+        value: cleanVal,
+        costBasis: cleanCost,
+        recordedAt: nowIso,
+        recordedBy,
+        source: 'manual',
+        note: '銘柄を登録',
+        updatedAt: nowIso,
+      };
+      commitState((prev) => ({
+        ...prev,
+        investments: [...(prev.investments ?? []), inv],
+        investmentSnapshots: [...(prev.investmentSnapshots ?? []), snap],
+      }));
+      showToast(`「${inv.name}」を追加しました`);
+    },
+    [commitState, showToast],
+  );
+
+  const updateInvestment = useCallback(
+    (investmentId: string, patch: Partial<InvestmentAsset>) => {
+      const nowIso = new Date().toISOString();
+      const recordedBy = prefsRef.current.activeMember;
+      commitState((prev) => {
+        const currentList = prev.investments ?? [];
+        const existing = currentList.find((inv) => inv.id === investmentId);
+        if (!existing) return prev;
+
+        const nextVal =
+          typeof patch.currentValue === 'number'
+            ? Math.max(0, Math.round(patch.currentValue))
+            : existing.currentValue;
+        const nextCost =
+          typeof patch.costBasis === 'number'
+            ? Math.max(0, Math.round(patch.costBasis))
+            : existing.costBasis;
+
+        const nextInvestments = currentList.map((inv) =>
+          inv.id === investmentId
+            ? {
+                ...inv,
+                ...patch,
+                currentValue: nextVal,
+                costBasis: nextCost,
+                updatedAt: nowIso,
+              }
+            : inv,
+        );
+
+        const nextInvSnapshots = [...(prev.investmentSnapshots ?? [])];
+        if (typeof patch.currentValue === 'number') {
+          nextInvSnapshots.push({
+            id: makeId('isnap'),
+            investmentId,
+            value: nextVal,
+            costBasis: nextCost,
+            recordedAt: nowIso,
+            recordedBy,
+            source: 'manual',
+            note: '評価額を手入力更新',
+            updatedAt: nowIso,
+          });
+        }
+
+        return {
+          ...prev,
+          investments: nextInvestments,
+          investmentSnapshots: nextInvSnapshots,
+        };
+      });
+      showToast('証券資産を更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const deleteInvestment = useCallback(
+    (investmentId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => {
+        const tombstones: Record<string, string> = {
+          ...(prev.deletedIds ?? {}),
+          [investmentId]: nowIso,
+        };
+        for (const s of prev.investmentSnapshots ?? []) {
+          if (s.investmentId === investmentId) {
+            tombstones[s.id] = nowIso;
+          }
+        }
+        return {
+          ...prev,
+          investments: (prev.investments ?? []).filter((inv) => inv.id !== investmentId),
+          investmentSnapshots: (prev.investmentSnapshots ?? []).filter(
+            (s) => s.investmentId !== investmentId,
+          ),
+          deletedIds: tombstones,
+        };
+      });
+      showToast('証券資産を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
   const updateCoupleNames = useCallback(
     (husband: string, wife: string) => {
       commitState((prev) => ({
@@ -745,6 +921,8 @@ export function useHouseholdStore() {
       for (const b of prev.cardBills) tombstones[b.id] = nowIso;
       for (const f of prev.fixedCosts) tombstones[f.id] = nowIso;
       for (const t of prev.transactions) tombstones[t.id] = nowIso;
+      for (const inv of prev.investments ?? []) tombstones[inv.id] = nowIso;
+      for (const isnap of prev.investmentSnapshots ?? []) tombstones[isnap.id] = nowIso;
       return { ...blank, deletedIds: tombstones };
     });
     showToast('残高・明細をクリアして新しく開始しました', 'info');
@@ -788,6 +966,9 @@ export function useHouseholdStore() {
     updateBudget,
     updateAccount,
     addAccount,
+    addInvestment,
+    updateInvestment,
+    deleteInvestment,
     updateCoupleNames,
     resetToDemo,
     resetToBlank,

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createDefaultAccounts } from '../data/presets';
-import { parseOcrTextToBankData } from './ocrParser';
+import { createDefaultAccounts, createDefaultInvestments } from '../data/presets';
+import { parseMultiEntryOcrText, parseOcrTextToBankData } from './ocrParser';
 
 const accounts = createDefaultAccounts();
+const investments = createDefaultInvestments();
 
 describe('ocrParser', () => {
   it('parses ゆうちょ銀行 screenshot text and extracts savings balance', () => {
@@ -100,5 +101,60 @@ describe('ocrParser', () => {
     expect(res.detectedPreset).toBe('sbi');
     expect(res.suggestedAccountId).toBe('acc-sbi-husband');
     expect(res.amount).toBe(1240000);
+  });
+
+  it('parses SMBC billing notification screenshot text into card_bill', () => {
+    const raw = `
+      【三井住友銀行】口座引き落としの事前お知らせ
+      口座引落予定日：2026年12月26日
+      ◆明細 1
+      引落金額： 82,500円
+      内容 ： ミツイスミトモカード（カ
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('card_bill');
+    expect(res.suggestedAccountId).toBe('acc-olive-card');
+    expect(res.amount).toBe(82500);
+    expect(res.dueDate).toBe('2026-12-26');
+    expect(res.confidence).toBe('high');
+  });
+
+  it('extracts multiple bank & NISA entries from Moneytree summary list screenshot', () => {
+    const raw = `
+      Moneytree 口座一覧
+      合計 2,492,000円
+      三井住友銀行 Olive 715,000円
+      第四北越銀行 435,000円
+      ゆうちょ銀行 162,000円
+      SBI証券 NISA 1,180,000円
+    `;
+    const batch = parseMultiEntryOcrText(raw, accounts, investments, 'husband');
+    expect(batch).toHaveLength(4);
+    expect(batch.find((b) => b.accountId === 'acc-olive-bank')?.amount).toBe(715000);
+    expect(batch.find((b) => b.accountId === 'acc-daishi-husband')?.amount).toBe(435000);
+    expect(batch.find((b) => b.accountId === 'acc-yucho-wife')?.amount).toBe(162000);
+    expect(batch.find((b) => b.investmentId === 'inv-demo-nisa')?.amount).toBe(1180000);
+
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.batchItems).toHaveLength(4);
+  });
+
+  it('extracts multiple SBI securities holdings (stocks, NISA, iDeCo) from portfolio screenshot', () => {
+    const raw = `
+      SBI証券 保有資産一覧
+      評価額合計 2,787,000円
+      トヨタ自動車(7203) 310,000円
+      NTT(9432) 242,000円
+      三菱UFJ(8306) 385,000円
+      NISA 1,180,000円
+      SBI iDeCo 670,000円
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.batchItems).toHaveLength(5);
+    expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-stock-1')?.amount).toBe(310000);
+    expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-stock-2')?.amount).toBe(242000);
+    expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-stock-3')?.amount).toBe(385000);
+    expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-nisa')?.amount).toBe(1180000);
+    expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-ideco')?.amount).toBe(670000);
   });
 });

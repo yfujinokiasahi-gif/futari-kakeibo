@@ -77,6 +77,10 @@ export function loadHouseholdState(): HouseholdState {
     }
     return {
       ...parsed,
+      investments: Array.isArray(parsed.investments) ? parsed.investments : [],
+      investmentSnapshots: Array.isArray(parsed.investmentSnapshots)
+        ? parsed.investmentSnapshots
+        : [],
       deletedIds: parsed.deletedIds ?? {},
     };
   } catch {
@@ -179,6 +183,16 @@ export function mergeHouseholdStates(
     fixedCosts: mergeEntityList(local.fixedCosts, remote.fixedCosts, deletedIds),
     transactions: mergeEntityList(local.transactions, remote.transactions, deletedIds),
     budgets: Array.from(budgetsMap.values()),
+    investments: mergeEntityList(
+      local.investments ?? [],
+      remote.investments ?? [],
+      deletedIds,
+    ),
+    investmentSnapshots: mergeEntityList(
+      local.investmentSnapshots ?? [],
+      remote.investmentSnapshots ?? [],
+      deletedIds,
+    ),
     deletedIds,
     updatedAt: new Date(Math.max(localUpdated, remoteUpdated, Date.now())).toISOString(),
   };
@@ -202,11 +216,25 @@ export function parseImportedHouseholdJson(jsonText: string): HouseholdState {
   if (parsed && typeof parsed === 'object' && 'state' in parsed) {
     const wrapped = parsed as { state: unknown };
     if (isValidHouseholdState(wrapped.state)) {
-      return { ...wrapped.state, deletedIds: wrapped.state.deletedIds ?? {} };
+      return {
+        ...wrapped.state,
+        investments: Array.isArray(wrapped.state.investments) ? wrapped.state.investments : [],
+        investmentSnapshots: Array.isArray(wrapped.state.investmentSnapshots)
+          ? wrapped.state.investmentSnapshots
+          : [],
+        deletedIds: wrapped.state.deletedIds ?? {},
+      };
     }
   }
   if (isValidHouseholdState(parsed)) {
-    return { ...parsed, deletedIds: parsed.deletedIds ?? {} };
+    return {
+      ...parsed,
+      investments: Array.isArray(parsed.investments) ? parsed.investments : [],
+      investmentSnapshots: Array.isArray(parsed.investmentSnapshots)
+        ? parsed.investmentSnapshots
+        : [],
+      deletedIds: parsed.deletedIds ?? {},
+    };
   }
   throw new Error('家計簿データの形式が正しくありません。');
 }

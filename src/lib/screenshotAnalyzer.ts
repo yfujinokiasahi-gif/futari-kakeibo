@@ -1,6 +1,8 @@
 import {
   Account,
   BankPresetKey,
+  BatchDetectedItem,
+  InvestmentAsset,
   MemberRole,
   ScreenshotAnalysisResult,
 } from '../types/kakeibo';
@@ -62,6 +64,7 @@ export async function compressScreenshotFile(file: File): Promise<PreparedScreen
 async function analyzeWithDirectGemini(
   prepared: PreparedScreenshot,
   accounts: Account[],
+  investments: InvestmentAsset[],
   activeOwner: MemberRole,
   apiKey: string,
 ): Promise<ScreenshotAnalysisResult> {
@@ -74,17 +77,31 @@ async function analyzeWithDirectGemini(
     )
     .join('\n');
 
-  const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された銀行アプリまたはクレジットカードアプリのスクリーンショットから残高または請求予定額を抽出し、厳密なJSONで返してください。
+  const investmentListText = investments
+    .filter((inv) => inv.isActive)
+    .map(
+      (inv) =>
+        `- id: "${inv.id}", name: "${inv.name}", category: "${inv.category}", ticker: "${inv.ticker ?? ''}", broker: "${inv.broker}"`,
+    )
+    .join('\n');
+
+  const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、または引き落としお知らせメールのスクリーンショットから残高・請求予定額・投資評価額を抽出し、厳密なJSONで返してください。
 
 現在の操作ユーザー: ${activeOwnerLabel}
-登録済み口座一覧:
+登録済み口座・カード一覧:
 ${accountListText}
 
-注意:
-- 銀行口座なら recordType="bank_balance"、クレカ請求画面なら recordType="card_bill"。
-- ポイント残高や利用可能枠ではなく、預金残高または今回/次回請求予定額を amount に設定してください。
-- 第四北越銀行は現在の操作ユーザー (${activeOwnerLabel}) 側の口座を優先してください。
-- 候補があれば candidates: [{ amount, label, score }] に最大4件入れてください。
+登録済み投資・証券資産一覧:
+${investmentListText || '（未登録）'}
+
+抽出ルール:
+1. 単一の銀行口座なら recordType="bank_balance"、単一のクレカ請求や引き落としメールなら recordType="card_bill"。
+2. ポイント残高や利用可能枠ではなく、預金残高・請求予定額・評価額を整数（円）で抽出してください。
+3. 第四北越銀行は現在の操作ユーザー (${activeOwnerLabel}) 側の口座を優先してください。
+4. Moneytreeの口座一覧、SBI証券の保有株/NISA/iDeCo一覧、または複数明細のある引き落とし通知メールのように「1枚の中に複数の口座・銘柄・明細」がある場合は、必ず batchItems 配列に各項目を入れてください。
+   - 銀行残高: recordType="bank_balance", accountId に該当口座ID
+   - クレカ請求: recordType="card_bill", accountId に該当カードID, dueDate="YYYY-MM-DD"
+   - 株/NISA/iDeCo評価額: recordType="investment_value", investmentId に該当投資ID
 
 JSON出力形式:
 {
@@ -93,6 +110,17 @@ JSON出力形式:
   "suggestedAccountId": "string",
   "amount": number | null,
   "candidates": [{ "amount": number, "label": "string", "score": number }],
+  "batchItems": [{
+    "recordType": "bank_balance" | "card_bill" | "investment_value",
+    "accountId": "string | null",
+    "investmentId": "string | null",
+    "label": "string",
+    "amount": number,
+    "dueDate": "YYYY-MM-DD | null",
+    "billingMonth": "YYYY-MM | null",
+    "confidence": "high" | "medium" | "low",
+    "note": "string"
+  }],
   "dueDate": "YYYY-MM-DD" | null,
   "billingMonth": "YYYY-MM" | null,
   "confidence": "high" | "medium" | "low",
@@ -143,6 +171,26 @@ JSON出力形式:
       ? parsed.suggestedAccountId
       : matchAccountIdFromPreset(detectedPreset, accounts, activeOwner);
 
+  const batchItems: BatchDetectedItem[] | undefined = Array.isArray(parsed.batchItems)
+    ? parsed.batchItems
+        .filter((x: unknown): x is BatchDetectedItem => Boolean(x && typeof x === 'object'))
+        .map((x: BatchDetectedItem) => ({
+          recordType:
+            x.recordType === 'card_bill' || x.recordType === 'investment_value'
+              ? x.recordType
+              : 'bank_balance',
+          accountId: x.accountId ?? undefined,
+          investmentId: x.investmentId ?? undefined,
+          label: x.label || '',
+          amount: typeof x.amount === 'number' ? Math.round(x.amount) : 0,
+          dueDate: x.dueDate ?? undefined,
+          billingMonth: x.billingMonth ?? undefined,
+          confidence: x.confidence ?? 'medium',
+          note: x.note,
+        }))
+        .filter((x: BatchDetectedItem) => x.amount > 0)
+    : undefined;
+
   return {
     engine: 'gemini',
     recordType: parsed.recordType === 'card_bill' ? 'card_bill' : 'bank_balance',
@@ -150,6 +198,7 @@ JSON出力形式:
     suggestedAccountId,
     amount: typeof parsed.amount === 'number' ? Math.round(parsed.amount) : null,
     candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+    batchItems: batchItems && batchItems.length > 0 ? batchItems : undefined,
     dueDate: parsed.dueDate ?? undefined,
     billingMonth: parsed.billingMonth ?? undefined,
     confidence: parsed.confidence ?? 'high',
@@ -161,6 +210,7 @@ JSON出力形式:
 async function analyzeWithServerProxy(
   prepared: PreparedScreenshot,
   accounts: Account[],
+  investments: InvestmentAsset[],
   activeOwner: MemberRole,
 ): Promise<ScreenshotAnalysisResult | null> {
   try {
@@ -179,6 +229,15 @@ async function analyzeWithServerProxy(
             owner: a.owner,
             type: a.type,
             presetKey: a.presetKey,
+          })),
+        investments: investments
+          .filter((inv) => inv.isActive)
+          .map((inv) => ({
+            id: inv.id,
+            name: inv.name,
+            category: inv.category,
+            ticker: inv.ticker,
+            broker: inv.broker,
           })),
       }),
     });
@@ -204,6 +263,7 @@ async function analyzeWithServerProxy(
 async function analyzeWithBrowserOcr(
   prepared: PreparedScreenshot,
   accounts: Account[],
+  investments: InvestmentAsset[],
   activeOwner: MemberRole,
   onProgress?: (pct: number, statusText: string) => void,
 ): Promise<ScreenshotAnalysisResult> {
@@ -232,7 +292,7 @@ async function analyzeWithBrowserOcr(
       throw new Error('EMPTY_OCR_TEXT');
     }
 
-    return parseOcrTextToBankData(rawText, accounts, activeOwner);
+    return parseOcrTextToBankData(rawText, accounts, activeOwner, new Date(), investments);
   } catch {
     const fallbackAccountId =
       accounts.find((a) => a.isActive && a.owner === activeOwner && a.type === 'bank')?.id ??
@@ -247,7 +307,7 @@ async function analyzeWithBrowserOcr(
       candidates: [],
       confidence: 'low',
       rawText: '',
-      summary: '自動読み取りが利用できないため、右のスクショを見ながら金額を入力してください',
+      summary: '自動読み取りが利用できないため、左のスクショを見ながら金額を入力してください',
     };
   }
 }
@@ -258,11 +318,13 @@ export async function analyzeScreenshot(
   activeOwner: MemberRole,
   options?: {
     geminiApiKey?: string;
+    investments?: InvestmentAsset[];
     onProgress?: (pct: number, statusText: string) => void;
   },
 ): Promise<{ prepared: PreparedScreenshot; result: ScreenshotAnalysisResult }> {
   options?.onProgress?.(5, '画像を最適化中…');
   const prepared = await compressScreenshotFile(file);
+  const investments = options?.investments ?? [];
 
   const clientKey =
     options?.geminiApiKey?.trim() ||
@@ -276,6 +338,7 @@ export async function analyzeScreenshot(
       const aiResult = await analyzeWithDirectGemini(
         prepared,
         accounts,
+        investments,
         activeOwner,
         clientKey,
       );
@@ -287,7 +350,7 @@ export async function analyzeScreenshot(
   }
 
   options?.onProgress?.(25, 'サーバーAIを確認中…');
-  const proxyResult = await analyzeWithServerProxy(prepared, accounts, activeOwner);
+  const proxyResult = await analyzeWithServerProxy(prepared, accounts, investments, activeOwner);
   if (proxyResult) {
     options?.onProgress?.(100, 'AI解析完了');
     return { prepared, result: proxyResult };
@@ -296,6 +359,7 @@ export async function analyzeScreenshot(
   const ocrResult = await analyzeWithBrowserOcr(
     prepared,
     accounts,
+    investments,
     activeOwner,
     options?.onProgress,
   );
@@ -308,7 +372,10 @@ export type SamplePresetId =
   | 'olive_bank'
   | 'olive_card'
   | 'daishi'
-  | 'sbi';
+  | 'sbi'
+  | 'smbc_email'
+  | 'moneytree_list'
+  | 'sbi_portfolio';
 
 interface SamplePresetSpec {
   id: SamplePresetId;
@@ -382,6 +449,46 @@ const SAMPLE_SPECS: Record<SamplePresetId, SamplePresetSpec> = {
     amountText: '1,285,000円',
     extraLines: ['スマート認証NEO済', 'SBIハイブリッド預金あり'],
   },
+  smbc_email: {
+    id: 'smbc_email',
+    fileName: 'sample-smbc-debit-email.png',
+    headerBg: '#166E4E',
+    brandTitle: '【三井住友銀行】口座引き落としの事前お知らせ',
+    subTitle: '口座引落予定日：2026年12月26日',
+    label: '◆明細 1  引落金額：',
+    amountText: '82,500円',
+    extraLines: ['内容 ： ミツイスミトモカード（カ', 'テスト用サンプル通知'],
+  },
+  moneytree_list: {
+    id: 'moneytree_list',
+    fileName: 'sample-moneytree-list.png',
+    headerBg: '#1F6A57',
+    brandTitle: 'Moneytree 口座一覧（サンプル）',
+    subTitle: '全口座・SBI投資まとめて表示',
+    label: '口座別 残高・評価額',
+    amountText: '合計 2,492,000円',
+    extraLines: [
+      '三井住友銀行 Olive  715,000円',
+      '第四北越銀行  435,000円',
+      'ゆうちょ銀行  162,000円',
+      'SBI証券 NISA  1,180,000円',
+    ],
+  },
+  sbi_portfolio: {
+    id: 'sbi_portfolio',
+    fileName: 'sample-sbi-portfolio.png',
+    headerBg: '#1D4E78',
+    brandTitle: 'SBI証券 保有資産一覧（サンプル）',
+    subTitle: '個別株・NISA・iDeCo',
+    label: '評価額合計 2,787,000円',
+    amountText: 'NISA 1,180,000円',
+    extraLines: [
+      'トヨタ自動車(7203)  310,000円',
+      'NTT(9432)  242,000円',
+      '三菱UFJ(8306)  385,000円',
+      'SBI iDeCo  670,000円',
+    ],
+  },
 };
 
 export async function generateSampleBankScreenshot(
@@ -405,32 +512,32 @@ export async function generateSampleBankScreenshot(
   ctx.fillRect(0, 0, 720, 148);
 
   ctx.fillStyle = '#FFFFFF';
-  ctx.font = 'bold 40px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
-  ctx.fillText(spec.brandTitle, 44, 88);
+  ctx.font = 'bold 34px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillText(spec.brandTitle, 36, 84);
 
-  ctx.font = '24px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.font = '23px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,0.88)';
-  ctx.fillText(spec.subTitle, 44, 128);
+  ctx.fillText(spec.subTitle, 36, 126);
 
   // Card box
   ctx.fillStyle = '#F7F8FA';
-  ctx.fillRect(36, 196, 648, 360);
+  ctx.fillRect(36, 188, 648, 520);
   ctx.strokeStyle = '#DCE2E8';
   ctx.lineWidth = 3;
-  ctx.strokeRect(36, 196, 648, 360);
+  ctx.strokeRect(36, 188, 648, 520);
 
   ctx.fillStyle = '#334155';
-  ctx.font = 'bold 34px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
-  ctx.fillText(spec.label, 72, 276);
+  ctx.font = 'bold 32px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
+  ctx.fillText(spec.label, 68, 260);
 
   ctx.fillStyle = '#0F172A';
-  ctx.font = 'bold 74px "DM Sans", "Noto Sans JP", sans-serif';
-  ctx.fillText(spec.amountText, 72, 396);
+  ctx.font = 'bold 62px "DM Sans", "Noto Sans JP", sans-serif';
+  ctx.fillText(spec.amountText, 68, 360);
 
-  ctx.fillStyle = '#475569';
+  ctx.fillStyle = '#334155';
   ctx.font = '28px "Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif';
   spec.extraLines.forEach((line, idx) => {
-    ctx.fillText(line, 72, 476 + idx * 46);
+    ctx.fillText(line, 68, 444 + idx * 54);
   });
 
   // Footer note
