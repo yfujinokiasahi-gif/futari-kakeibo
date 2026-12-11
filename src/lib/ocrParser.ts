@@ -437,6 +437,40 @@ export function parseMultiEntryOcrText(
       continue;
     }
 
+    // Moneytree「パーソナル」カテゴリ合計画面（銀行口座 / クレジットカード / 証券）
+    const catMatch = /^(銀行口座|クレジットカード|証券)$/.exec(line.replace(/\s+/g, ''));
+    if (catMatch) {
+      let catAmount: number | null = null;
+      for (let j = i + 1; j < Math.min(rawLines.length, i + 3); j += 1) {
+        const a = extractLinePositiveAmount(rawLines[j]);
+        if (a !== null) {
+          catAmount = a;
+          i = j;
+          break;
+        }
+      }
+      if (catAmount !== null) {
+        const cat = catMatch[1];
+        const key = `cat:${cat}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          items.push({
+            recordType:
+              cat === '銀行口座'
+                ? 'bank_balance'
+                : cat === 'クレジットカード'
+                  ? 'card_bill'
+                  : 'investment_value',
+            label: `Moneytree ${cat}合計`,
+            amount: catAmount,
+            confidence: 'medium',
+            note: 'カテゴリ合計です。反映先の口座/資産を選んでください',
+          });
+        }
+      }
+      continue;
+    }
+
     let amount = extractLinePositiveAmount(line);
     if (amount === null) {
       // Name and amount may be split across up to 3 following lines (typical OCR of list UIs)
@@ -446,6 +480,7 @@ export function parseMultiEntryOcrText(
           continue;
         }
         if (/合計|総資産|ポイント|利用可能枠|限度額/.test(nextLine)) break;
+        if (/^(銀行口座|クレジットカード|証券|電子マネー|その他)$/.test(nextLine.replace(/\s+/g, ''))) break;
         const nextAmt = extractLinePositiveAmount(nextLine);
         if (nextAmt === null) continue;
         const nextIsOwnEntry =
@@ -576,7 +611,7 @@ export function parseOcrTextToBankData(
 
   // 2. Check multi-entry lists (Moneytree account list / SBI portfolio)
   const multiItems = parseMultiEntryOcrText(normalized, accounts, investments, activeOwner);
-  const matchedCount = multiItems.filter((m) => m.accountId || m.investmentId).length;
+  const matchedCount = multiItems.filter((m) => m.accountId || m.investmentId || m.confidence === 'medium').length;
   if (
     matchedCount >= 2 ||
     (matchedCount === 1 && multiItems[0].recordType === 'investment_value') ||

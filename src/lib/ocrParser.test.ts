@@ -180,3 +180,15 @@ describe('parseMultiEntryOcrText (split lines / duplicates / unmatched)', () => 
     expect(items.some((i) => !i.accountId && i.amount === 78000)).toBe(true);
   });
 });
+
+describe('Moneytree category summary screen', () => {
+  it('expands 銀行口座 / クレジットカード(マイナス) / 証券 into rows', () => {
+    const raw = ['全資産', '¥1,500,000', '銀行口座', '¥300,000', 'クレジットカード', '-¥120,000', '電子マネー', '¥0', '証券', '¥1,200,000', 'その他'].join('\n');
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.batchItems?.map((b) => [b.recordType, b.amount])).toEqual([
+      ['bank_balance', 300000],
+      ['card_bill', 120000],
+      ['investment_value', 1200000],
+    ]);
+  });
+});
