@@ -158,3 +158,25 @@ describe('ocrParser', () => {
     expect(res.batchItems?.find((b) => b.investmentId === 'inv-demo-ideco')?.amount).toBe(670000);
   });
 });
+
+describe('parseMultiEntryOcrText (split lines / duplicates / unmatched)', () => {
+  it('pairs names with amounts on following lines and keeps unmatched rows', () => {
+    
+    const text = [
+      'ゆうちょ銀行',
+      '更新 12:30',
+      '¥120,000',
+      '第四北越銀行',
+      '¥340,000',
+      '第四北越銀行',
+      '¥56,000',
+      'どこかの信用金庫',
+      '¥78,000',
+    ].join('\n');
+    const items = parseMultiEntryOcrText(text, accounts, investments, 'husband');
+    expect(items.length).toBe(4);
+    const daishi = items.filter((i) => i.label.includes('第四'));
+    expect(new Set(daishi.map((i) => i.accountId)).size).toBe(2);
+    expect(items.some((i) => !i.accountId && i.amount === 78000)).toBe(true);
+  });
+});

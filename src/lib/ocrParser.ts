@@ -438,21 +438,29 @@ export function parseMultiEntryOcrText(
     }
 
     let amount = extractLinePositiveAmount(line);
-    if (amount === null && i + 1 < rawLines.length) {
-      const nextLine = rawLines[i + 1];
-      if (/^(?:¥|\\)?\s*\d[\d,]*\s*円?$/.test(nextLine)) {
-        const nextAmt = extractLinePositiveAmount(nextLine);
-        if (nextAmt !== null) {
-          line = `${line} ${nextLine}`;
-          amount = nextAmt;
-          i += 1;
+    if (amount === null) {
+      // Name and amount may be split across up to 3 following lines (typical OCR of list UIs)
+      for (let j = i + 1; j < Math.min(rawLines.length, i + 4); j += 1) {
+        const nextLine = rawLines[j];
+        if (/更新|\d{1,2}:\d{2}|\d{4}[\/年]\d{1,2}/.test(nextLine) && extractLinePositiveAmount(nextLine) === null) {
+          continue;
         }
+        if (/合計|総資産|ポイント|利用可能枠|限度額/.test(nextLine)) break;
+        const nextAmt = extractLinePositiveAmount(nextLine);
+        if (nextAmt === null) continue;
+        const nextIsOwnEntry =
+          matchInvestmentFromLine(nextLine, investments) ||
+          matchAccountFromLine(nextLine, accounts, activeOwner);
+        if (nextIsOwnEntry) break;
+        line = `${line} ${nextLine}`;
+        amount = nextAmt;
+        i = j;
+        break;
       }
     }
 
     if (amount === null) continue;
 
-    // 1. Check Investment matches (prefer investment when line mentions stock/NISA/iDeCo)
     const inv = matchInvestmentFromLine(line, investments);
     if (inv) {
       const dedupeKey = `inv:${inv.id}`;
@@ -470,13 +478,28 @@ export function parseMultiEntryOcrText(
       continue;
     }
 
-    // 2. Check Account matches
-    const acc = matchAccountFromLine(line, accounts, activeOwner);
+    let acc = matchAccountFromLine(line, accounts, activeOwner);
     if (acc) {
-      const recordType = acc.type === 'credit_card' ? 'card_bill' : 'bank_balance';
-      const dedupeKey = `${recordType}:${acc.id}`;
-      if (!seen.has(dedupeKey)) {
-        seen.add(dedupeKey);
+      let recordType: 'card_bill' | 'bank_balance' =
+        acc.type === 'credit_card' ? 'card_bill' : 'bank_balance';
+      let key = `${recordType}:${acc.id}`;
+      if (seen.has(key) && acc.presetKey) {
+        // Same institution listed twice (e.g. 夫婦それぞれの第四北越) → use the other owner's account
+        const alt = accounts.find(
+          (a) =>
+            a.isActive &&
+            a.presetKey === acc!.presetKey &&
+            a.id !== acc!.id &&
+            !seen.has(`${recordType}:${a.id}`),
+        );
+        if (alt) {
+          acc = alt;
+          recordType = alt.type === 'credit_card' ? 'card_bill' : 'bank_balance';
+          key = `${recordType}:${alt.id}`;
+        }
+      }
+      if (!seen.has(key)) {
+        seen.add(key);
         items.push({
           recordType,
           accountId: acc.id,
@@ -484,6 +507,23 @@ export function parseMultiEntryOcrText(
           amount,
           confidence: 'high',
           note: '一覧スクショより反映',
+        });
+      }
+      continue;
+    }
+
+    // Unmatched institution: keep it as a row so the user can pick the account manually
+    const text = line.replace(/[¥\\\d,，.円\s+\-−]/g, '');
+    if (text.length >= 2 && /銀行|信金|信用|金庫|農協|証券|カード|bank|card/i.test(text) && amount >= 1) {
+      const key = `unmatched:${text}:${amount}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        items.push({
+          recordType: /カード|請求|引落|支払/.test(line) ? 'card_bill' : 'bank_balance',
+          label: `${text.slice(0, 16)}（口座を選択）`,
+          amount,
+          confidence: 'low',
+          note: '口座を手動で選択してください',
         });
       }
     }
@@ -536,9 +576,11 @@ export function parseOcrTextToBankData(
 
   // 2. Check multi-entry lists (Moneytree account list / SBI portfolio)
   const multiItems = parseMultiEntryOcrText(normalized, accounts, investments, activeOwner);
+  const matchedCount = multiItems.filter((m) => m.accountId || m.investmentId).length;
   if (
-    multiItems.length >= 2 ||
-    (multiItems.length === 1 && multiItems[0].recordType === 'investment_value')
+    matchedCount >= 2 ||
+    (matchedCount === 1 && multiItems[0].recordType === 'investment_value') ||
+    (matchedCount === 1 && multiItems.length >= 2)
   ) {
     const firstAccountItem = multiItems.find((m) => m.accountId);
     const matchedAcc = firstAccountItem
