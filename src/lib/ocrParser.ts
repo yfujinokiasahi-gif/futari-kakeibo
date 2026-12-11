@@ -438,10 +438,15 @@ export function parseMultiEntryOcrText(
     }
 
     // Moneytree「パーソナル」カテゴリ合計画面（銀行口座 / クレジットカード / 証券）
-    const catMatch = /^(銀行口座|クレジットカード|証券)$/.exec(line.replace(/\s+/g, ''));
+    // OCRは「銀行 口座」「クレ ジッ トカ ー ド」のように文字間に空白が入るため、空白を除いて判定する
+    const compactLine = line.replace(/\s+/g, '');
+    const catMatch = /^(銀行口座|クレジットカード|証券|電子マネー|その他)$/.exec(compactLine);
     if (catMatch) {
+      const cat = catMatch[1];
+      if (cat === '電子マネー' || cat === 'その他') continue;
       let catAmount: number | null = null;
-      for (let j = i + 1; j < Math.min(rawLines.length, i + 3); j += 1) {
+      for (let j = i + 1; j < Math.min(rawLines.length, i + 4); j += 1) {
+        if (/^(銀行口座|クレジットカード|証券|電子マネー|その他)$/.test(rawLines[j].replace(/\s+/g, ''))) break;
         const a = extractLinePositiveAmount(rawLines[j]);
         if (a !== null) {
           catAmount = a;
@@ -449,24 +454,24 @@ export function parseMultiEntryOcrText(
           break;
         }
       }
-      if (catAmount !== null) {
-        const cat = catMatch[1];
-        const key = `cat:${cat}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          items.push({
-            recordType:
-              cat === '銀行口座'
-                ? 'bank_balance'
-                : cat === 'クレジットカード'
-                  ? 'card_bill'
-                  : 'investment_value',
-            label: `Moneytree ${cat}合計`,
-            amount: catAmount,
-            confidence: 'medium',
-            note: 'カテゴリ合計です。反映先の口座/資産を選んでください',
-          });
-        }
+      const key = `cat:${cat}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        items.push({
+          recordType:
+            cat === '銀行口座'
+              ? 'bank_balance'
+              : cat === 'クレジットカード'
+                ? 'card_bill'
+                : 'investment_value',
+          label: `Moneytree ${cat}合計`,
+          amount: catAmount ?? 0,
+          confidence: 'medium',
+          note:
+            catAmount === null
+              ? '金額を読み取れませんでした。手入力してください'
+              : 'カテゴリ合計です。反映先の口座/資産を選んでください',
+        });
       }
       continue;
     }

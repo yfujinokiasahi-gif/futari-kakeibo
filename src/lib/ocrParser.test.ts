@@ -192,3 +192,15 @@ describe('Moneytree category summary screen', () => {
     ]);
   });
 });
+
+describe('Moneytree category screen with noisy OCR', () => {
+  it('keeps a row even when the card amount is garbled', () => {
+    const raw = ['全 資産', '間 9820.624 間', '銀行 口座', '\\412,345 上', 'クレ ジッ トカ ー ド', 'ゴン アク アン 5 リン', '電子 マネ ー', '\\0 則', '証券', '\\2,468,101 ご', 'その 他'].join('\n');
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.batchItems?.map((b) => [b.recordType, b.amount])).toEqual([
+      ['bank_balance', 412345],
+      ['card_bill', 0],
+      ['investment_value', 2468101],
+    ]);
+  });
+});
