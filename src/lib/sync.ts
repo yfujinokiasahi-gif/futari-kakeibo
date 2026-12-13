@@ -80,6 +80,18 @@ function mapSyncError(code?: string): string {
   }
 }
 
+function normalizeSyncedState(state: HouseholdState): HouseholdState {
+  return {
+    ...state,
+    investments: Array.isArray(state.investments) ? state.investments : [],
+    investmentSnapshots: Array.isArray(state.investmentSnapshots)
+      ? state.investmentSnapshots
+      : [],
+    utilityBills: Array.isArray(state.utilityBills) ? state.utilityBills : [],
+    deletedIds: state.deletedIds ?? {},
+  };
+}
+
 export async function createHouseholdRoom(
   config: SyncConfig,
   initialState: HouseholdState,
@@ -99,7 +111,7 @@ export async function createHouseholdRoom(
   if (!res?.ok || !res.state) {
     throw new Error(mapSyncError(res?.error));
   }
-  return { state: res.state, version: Number(res.version ?? 1) };
+  return { state: normalizeSyncedState(res.state), version: Number(res.version ?? 1) };
 }
 
 export async function pullStateFromCloud(
@@ -119,7 +131,7 @@ export async function pullStateFromCloud(
   if (!res?.ok || !res.state) {
     throw new Error(mapSyncError(res?.error));
   }
-  return { state: res.state, version: Number(res.version ?? 1) };
+  return { state: normalizeSyncedState(res.state), version: Number(res.version ?? 1) };
 }
 
 export async function pushStateToCloud(
@@ -145,7 +157,7 @@ export async function pushStateToCloud(
 
   if (!res?.ok && res?.error === 'VERSION_CONFLICT' && res.state) {
     // Merge concurrent remote changes with local state and retry once
-    const merged = mergeHouseholdStates(localState, res.state);
+    const merged = mergeHouseholdStates(localState, normalizeSyncedState(res.state));
     const retry = await client.rpc('sync_push_household', {
       p_sync_code: cleanCode,
       p_passcode_hash: passcodeHash,
@@ -159,13 +171,13 @@ export async function pushStateToCloud(
     if (!retryRes?.ok || !retryRes.state) {
       throw new Error(mapSyncError(retryRes?.error));
     }
-    return { state: retryRes.state, version: Number(retryRes.version ?? 1) };
+    return { state: normalizeSyncedState(retryRes.state), version: Number(retryRes.version ?? 1) };
   }
 
   if (!res?.ok || !res.state) {
     throw new Error(mapSyncError(res?.error));
   }
-  return { state: res.state, version: Number(res.version ?? 1) };
+  return { state: normalizeSyncedState(res.state), version: Number(res.version ?? 1) };
 }
 
 export interface RealtimeSubscription {

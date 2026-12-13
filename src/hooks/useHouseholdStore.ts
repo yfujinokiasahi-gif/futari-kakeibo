@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createBlankHouseholdState, createDemoHouseholdState } from '../data/presets';
-import { createFixedCostTransactions, getCurrentMonth } from '../lib/finance';
+import {
+  createFixedCostTransactions,
+  getCurrentMonth,
+  getTodayISO,
+  UTILITY_META,
+} from '../lib/finance';
 import {
   loadHouseholdState,
   loadLocalPreferences,
@@ -34,6 +39,8 @@ import {
   SyncConfig,
   SyncStatus,
   Transaction,
+  UtilityBill,
+  UtilityKind,
 } from '../types/kakeibo';
 
 function makeId(prefix: string): string {
@@ -42,16 +49,126 @@ function makeId(prefix: string): string {
 }
 
 export interface BatchScreenshotInputItem {
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
   accountId?: string;
   investmentId?: string;
   newInvestmentName?: string;
   newInvestmentCategory?: InvestmentCategory;
+  utilityKind?: UtilityKind;
+  providerName?: string;
+  coveredMonths?: 1 | 2;
+  usageValue?: number;
+  usageUnit?: 'kWh' | 'm3';
+  utilityStatus?: 'scheduled' | 'paid';
   amount: number;
   source: InputSource;
   dueDate?: string;
   billingMonth?: string;
   note?: string;
+}
+
+export interface UpsertUtilityBillInput {
+  id?: string;
+  kind: UtilityKind;
+  providerName: string;
+  billingMonth: string;
+  amount: number;
+  coveredMonths: 1 | 2;
+  usageValue?: number;
+  usageUnit?: 'kWh' | 'm3';
+  dueDate?: string;
+  accountId?: string;
+  status?: 'scheduled' | 'paid';
+  source: InputSource;
+  note?: string;
+}
+
+function upsertUtilityBillIntoLists(
+  utilityBills: UtilityBill[],
+  transactions: Transaction[],
+  input: UpsertUtilityBillInput,
+  recordedBy: MemberRole,
+  nowIso: string,
+): { utilityBills: UtilityBill[]; transactions: Transaction[]; billId: string } {
+  const billingMonth = input.billingMonth || getCurrentMonth();
+  const cleanAmount = Math.max(0, Math.round(input.amount));
+  const coveredMonths: 1 | 2 = input.coveredMonths === 2 ? 2 : 1;
+  const meta = UTILITY_META[input.kind];
+  const providerName = input.providerName.trim() || meta.defaultProvider;
+  const usageUnit = input.usageUnit ?? meta.usageUnit;
+  const usageValue =
+    typeof input.usageValue === 'number' && Number.isFinite(input.usageValue)
+      ? input.usageValue
+      : undefined;
+
+  const existing = utilityBills.find(
+    (b) =>
+      (input.id && b.id === input.id) ||
+      (b.kind === input.kind && b.billingMonth === billingMonth),
+  );
+
+  const billId = existing ? existing.id : `util-${input.kind}-${billingMonth}`;
+  const resolvedAccountId =
+    input.accountId !== undefined
+      ? input.accountId.trim() || undefined
+      : existing?.accountId;
+  const resolvedDueDate =
+    input.dueDate !== undefined ? input.dueDate.trim() || undefined : existing?.dueDate;
+  const resolvedStatus: 'scheduled' | 'paid' = input.status ?? existing?.status ?? 'scheduled';
+
+  const updatedBill: UtilityBill = {
+    id: billId,
+    kind: input.kind,
+    providerName,
+    billingMonth,
+    amount: cleanAmount,
+    coveredMonths,
+    usageValue: usageValue ?? existing?.usageValue,
+    usageUnit,
+    dueDate: resolvedDueDate,
+    accountId: resolvedAccountId,
+    status: resolvedStatus,
+    recordedBy,
+    source: input.source,
+    note: input.note ?? existing?.note,
+    updatedAt: nowIso,
+  };
+
+  const nextUtilityBills = existing
+    ? utilityBills.map((b) => (b.id === existing.id ? updatedBill : b))
+    : [...utilityBills, updatedBill];
+
+  const txId = `tx-${billId}`;
+  const currentMonth = getCurrentMonth();
+  const txDate =
+    updatedBill.dueDate ||
+    (billingMonth === currentMonth ? getTodayISO() : `${billingMonth}-25`);
+  const txTitle = `${meta.shortLabel}（${updatedBill.providerName}${
+    updatedBill.coveredMonths === 2 ? '・2ヶ月分' : ''
+  }）`;
+
+  const existingTxIdx = transactions.findIndex(
+    (t) => t.id === txId || t.utilityBillId === billId,
+  );
+  const txRecord: Transaction = {
+    id: existingTxIdx >= 0 ? transactions[existingTxIdx].id : txId,
+    type: 'expense',
+    title: txTitle,
+    amount: cleanAmount,
+    date: txDate,
+    categoryId: 'utilities',
+    owner: 'shared',
+    accountId: updatedBill.accountId,
+    utilityBillId: billId,
+    createdBy: recordedBy,
+    updatedAt: nowIso,
+  };
+  const nextTransactions =
+    existingTxIdx >= 0
+      ? transactions.map((t, i) => (i === existingTxIdx ? txRecord : t))
+      : [...transactions, txRecord];
+
+  return { utilityBills: nextUtilityBills, transactions: nextTransactions, billId };
 }
 
 export interface ToastMessage {
@@ -466,10 +583,40 @@ export function useHouseholdStore() {
         const nextBills = [...prev.cardBills];
         const nextInvestments = [...(prev.investments ?? [])];
         const nextInvSnapshots = [...(prev.investmentSnapshots ?? [])];
+        let nextUtilityBills = [...(prev.utilityBills ?? [])];
+        let nextTransactions = [...prev.transactions];
 
         for (const item of items) {
           const cleanAmount = Math.max(0, Math.round(item.amount));
-          if (item.recordType === 'investment_value') {
+          if (item.recordType === 'utility_bill') {
+            const kind = item.utilityKind ?? 'electricity';
+            const coveredMonths: 1 | 2 =
+              item.coveredMonths === 2 || kind === 'water' ? 2 : 1;
+            const res = upsertUtilityBillIntoLists(
+              nextUtilityBills,
+              nextTransactions,
+              {
+                kind,
+                providerName: item.providerName ?? UTILITY_META[kind].defaultProvider,
+                billingMonth:
+                  item.billingMonth ||
+                  (item.dueDate ? item.dueDate.slice(0, 7) : getCurrentMonth()),
+                amount: cleanAmount,
+                coveredMonths,
+                usageValue: item.usageValue,
+                usageUnit: item.usageUnit ?? UTILITY_META[kind].usageUnit,
+                dueDate: item.dueDate,
+                accountId: item.accountId,
+                status: item.utilityStatus ?? 'scheduled',
+                source: item.source,
+                note: item.note,
+              },
+              recordedBy,
+              nowIso,
+            );
+            nextUtilityBills = res.utilityBills;
+            nextTransactions = res.transactions;
+          } else if (item.recordType === 'investment_value') {
             let targetInvId = item.investmentId;
             let idx = targetInvId
               ? nextInvestments.findIndex((inv) => inv.id === targetInvId)
@@ -589,6 +736,8 @@ export function useHouseholdStore() {
           cardBills: nextBills,
           investments: nextInvestments,
           investmentSnapshots: nextInvSnapshots,
+          utilityBills: nextUtilityBills,
+          transactions: nextTransactions,
         };
       });
 
@@ -946,6 +1095,70 @@ export function useHouseholdStore() {
     [commitState, showToast],
   );
 
+  const upsertUtilityBill = useCallback(
+    (input: UpsertUtilityBillInput) => {
+      const nowIso = new Date().toISOString();
+      const recordedBy = prefsRef.current.activeMember;
+      commitState((prev) => {
+        const res = upsertUtilityBillIntoLists(
+          prev.utilityBills ?? [],
+          prev.transactions,
+          input,
+          recordedBy,
+          nowIso,
+        );
+        return {
+          ...prev,
+          utilityBills: res.utilityBills,
+          transactions: res.transactions,
+        };
+      });
+      showToast(`${UTILITY_META[input.kind].shortLabel}の請求を登録しました`);
+    },
+    [commitState, showToast],
+  );
+
+  const markUtilityBillPaid = useCallback(
+    (billId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => ({
+        ...prev,
+        utilityBills: (prev.utilityBills ?? []).map((b) =>
+          b.id === billId ? { ...b, status: 'paid', updatedAt: nowIso } : b,
+        ),
+      }));
+      showToast('支払済みに更新しました');
+    },
+    [commitState, showToast],
+  );
+
+  const deleteUtilityBill = useCallback(
+    (billId: string) => {
+      const nowIso = new Date().toISOString();
+      commitState((prev) => {
+        const tombstones: Record<string, string> = {
+          ...(prev.deletedIds ?? {}),
+          [billId]: nowIso,
+        };
+        for (const tx of prev.transactions) {
+          if (tx.utilityBillId === billId || tx.id === `tx-${billId}`) {
+            tombstones[tx.id] = nowIso;
+          }
+        }
+        return {
+          ...prev,
+          utilityBills: (prev.utilityBills ?? []).filter((b) => b.id !== billId),
+          transactions: prev.transactions.filter(
+            (t) => t.utilityBillId !== billId && t.id !== `tx-${billId}`,
+          ),
+          deletedIds: tombstones,
+        };
+      });
+      showToast('光熱費の記録を削除しました', 'info');
+    },
+    [commitState, showToast],
+  );
+
   const resetToDemo = useCallback(() => {
     const demo = createDemoHouseholdState();
     commitState(() => demo);
@@ -963,6 +1176,7 @@ export function useHouseholdStore() {
       for (const t of prev.transactions) tombstones[t.id] = nowIso;
       for (const inv of prev.investments ?? []) tombstones[inv.id] = nowIso;
       for (const isnap of prev.investmentSnapshots ?? []) tombstones[isnap.id] = nowIso;
+      for (const ub of prev.utilityBills ?? []) tombstones[ub.id] = nowIso;
       return { ...blank, deletedIds: tombstones };
     });
     showToast('残高・明細をクリアして新しく開始しました', 'info');
@@ -997,6 +1211,9 @@ export function useHouseholdStore() {
     markCardBillPaid,
     deleteCardBill,
     applyBatchScreenshotResults,
+    upsertUtilityBill,
+    markUtilityBillPaid,
+    deleteUtilityBill,
     addFixedCost,
     updateFixedCost,
     deleteFixedCost,

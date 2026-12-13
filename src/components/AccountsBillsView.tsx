@@ -208,8 +208,10 @@ export const AccountsBillsView: React.FC<AccountsBillsViewProps> = ({
         state.snapshots,
         state.cardBills,
         state.fixedCosts,
+        undefined,
+        state.utilityBills ?? [],
       ),
-    [state.accounts, state.snapshots, state.cardBills, state.fixedCosts],
+    [state.accounts, state.snapshots, state.cardBills, state.fixedCosts, state.utilityBills],
   );
 
   const latestMap = useMemo(

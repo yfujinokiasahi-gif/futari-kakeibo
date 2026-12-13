@@ -226,3 +226,157 @@ describe('Moneytree category screen with noisy OCR', () => {
   });
 });
 
+describe('utility inspection slip OCR (東北電力・ガス・水道)', () => {
+  it('parses postal gas inspection slip with Reiwa dates into utility_bill', () => {
+    const raw = `
+      ガスご使用量・料金のお知らせ
+      検針日 令和8年12月2日
+      令和8年11月分
+      ガスご使用量 38 m3
+      今回ご請求額 6,400円
+      内消費税等 581円
+      納期限 令和8年12月27日
+      お支払方法 振込票
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(6400);
+    expect(res.billingMonth).toBe('2026-11');
+    expect(res.dueDate).toBe('2026-12-27');
+    expect(res.suggestedAccountId).toBe('');
+    expect(res.batchItems?.[0]).toMatchObject({
+      recordType: 'utility_bill',
+      utilityKind: 'gas',
+      coveredMonths: 1,
+      usageValue: 38,
+      usageUnit: 'm3',
+      amount: 6400,
+    });
+  });
+
+  it('parses 2-month postal water slip, sums 水道+下水道 when total missing, and never misclassifies bank mention', () => {
+    const raw = `
+      新潟市水道局 上下水道使用量のお知らせ
+      10月〜11月分
+      水道料金 4,200円
+      下水道使用料 3,600円
+      ご使用水量 36 m3
+      振替口座 第四北越銀行
+      口座振替日 2026年12月25日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(7800);
+    expect(res.billingMonth).toBe('2026-11');
+    expect(res.dueDate).toBe('2026-12-25');
+    expect(res.suggestedAccountId).toBe('acc-daishi-husband');
+    expect(res.batchItems?.[0]).toMatchObject({
+      recordType: 'utility_bill',
+      utilityKind: 'water',
+      coveredMonths: 2,
+      usageValue: 36,
+      usageUnit: 'm3',
+      amount: 7800,
+    });
+  });
+
+  it('parses 東北電力 よりそうeねっと screenshot text', () => {
+    const raw = `
+      東北電力 よりそうeねっと
+      2026年12月分 電気料金のお知らせ
+      ご請求予定金額 11,800円
+      使用電力量 320 kWh
+      引落予定日：2026年12月26日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(11800);
+    expect(res.billingMonth).toBe('2026-12');
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'electricity',
+      providerName: '東北電力',
+      coveredMonths: 1,
+      usageValue: 320,
+      usageUnit: 'kWh',
+    });
+  });
+
+  it('handles Tesseract-spaced Japanese characters on 東北電力 screenshot', () => {
+    const raw = `
+      東 北 電 力 よ り そ う e ね っ と
+      2026年12月分 電 気 料 金 の お 知 ら せ
+      ご 請 求 予 定 金 額 11,800 円
+      使 用 電 力 量 320 kWh
+      引 落 予 定 日 ： 2026年12月26日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(11800);
+    expect(res.dueDate).toBe('2026-12-26');
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'electricity',
+      providerName: '東北電力',
+      coveredMonths: 1,
+      usageValue: 320,
+      usageUnit: 'kWh',
+    });
+  });
+
+  it('handles Tesseract-spaced Japanese characters on postal ガス検針票', () => {
+    const raw = `
+      ガ ス ご 使 用 量 ・ 料 金 の お 知 ら せ
+      2026年12月分 都 市 ガ ス
+      今 回 ご 請 求 額 6,400 円
+      ガ ス ご 使 用 量 38 m3
+      納 期 限 ： 2026年12月27日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(6400);
+    expect(res.dueDate).toBe('2026-12-27');
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'gas',
+      coveredMonths: 1,
+      usageValue: 38,
+      usageUnit: 'm3',
+    });
+  });
+
+  it('handles Tesseract-spaced Japanese characters on 2-month postal 水道検針票', () => {
+    const raw = `
+      上 下 水 道 使 用 量 ・ 料 金 の お 知 ら せ
+      11 月 〜 12 月 分 （ 2 ヶ 月 分 ）
+      今 回 ご 請 求 予 定 金 額 7,800 円
+      ご 使 用 水 量 36 m3
+      納 期 限 ： 2026年12月28日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(7800);
+    expect(res.dueDate).toBe('2026-12-28');
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'water',
+      coveredMonths: 2,
+      usageValue: 36,
+      usageUnit: 'm3',
+    });
+  });
+
+  it('classifies electricity slip by kWh + billing words even if colored header text was missed by OCR', () => {
+    const raw = `
+      ご 請 求 予 定 金 額
+      11,800 円
+      使 用 電 力 量 320 kWh
+      引 落 予 定 日 ： 2026年12月26日
+    `;
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), investments);
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(11800);
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'electricity',
+      usageValue: 320,
+      usageUnit: 'kWh',
+    });
+  });
+});
+

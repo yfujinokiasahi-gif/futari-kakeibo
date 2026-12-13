@@ -4,6 +4,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Legend,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -11,11 +12,17 @@ import {
 } from 'recharts';
 import {
   CalendarCheck2,
+  Camera,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Droplets,
+  Flame,
+  Mail,
   Plus,
   PlusCircle,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   CATEGORIES,
@@ -23,17 +30,30 @@ import {
   INCOME_CATEGORIES,
   getCategoryDef,
 } from '../data/presets';
+import { UpsertUtilityBillInput } from '../hooks/useHouseholdStore';
 import {
+  buildUtilityMonthlySeries,
   calculateMonthlySummary,
+  calculateUtilitySummaries,
   formatMonthJP,
   formatShortDateJP,
   formatYen,
   getCurrentMonth,
   getPendingFixedCostsForMonth,
   getTodayISO,
+  isFixedCostActiveInMonth,
   shiftMonth,
+  UTILITY_META,
 } from '../lib/finance';
-import { CategoryId, FixedCostTemplate, HouseholdState, Owner } from '../types/kakeibo';
+import {
+  BillingFrequency,
+  BimonthlyParity,
+  CategoryId,
+  FixedCostTemplate,
+  HouseholdState,
+  Owner,
+  UtilityKind,
+} from '../types/kakeibo';
 
 interface BudgetFixedViewProps {
   state: HouseholdState;
@@ -52,6 +72,11 @@ interface BudgetFixedViewProps {
   onUpdateFixedCost: (id: string, patch: Partial<FixedCostTemplate>) => void;
   onDeleteFixedCost: (id: string) => void;
   onUpdateBudget: (categoryId: CategoryId, limit: number) => void;
+  onOpenScreenshot: () => void;
+  onOpenEmailImport: () => void;
+  onUpsertUtilityBill: (input: UpsertUtilityBillInput) => void;
+  onMarkUtilityBillPaid: (billId: string) => void;
+  onDeleteUtilityBill: (billId: string) => void;
 }
 
 export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
@@ -63,6 +88,11 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
   onUpdateFixedCost,
   onDeleteFixedCost,
   onUpdateBudget,
+  onOpenScreenshot,
+  onOpenEmailImport,
+  onUpsertUtilityBill,
+  onMarkUtilityBillPaid,
+  onDeleteUtilityBill,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonth());
   const [editingBudgetCat, setEditingBudgetCat] = useState<CategoryId | null>(null);
@@ -85,6 +115,22 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
   const [fcOwner, setFcOwner] = useState<Owner>('shared');
   const [fcAccountId, setFcAccountId] = useState(state.accounts[0]?.id ?? '');
   const [fcDay, setFcDay] = useState('27');
+  const [fcCycle, setFcCycle] = useState<'monthly' | 'bimonthly_odd' | 'bimonthly_even'>(
+    'monthly',
+  );
+
+  // Utility bills UI state
+  const [utilityChartMode, setUtilityChartMode] = useState<'normalized' | 'billed'>('normalized');
+  const [showUtilityForm, setShowUtilityForm] = useState(false);
+  const [uKind, setUKind] = useState<UtilityKind>('electricity');
+  const [uProvider, setUProvider] = useState('東北電力');
+  const [uMonth, setUMonth] = useState(getCurrentMonth());
+  const [uAmount, setUAmount] = useState('');
+  const [uCoveredMonths, setUCoveredMonths] = useState<1 | 2>(1);
+  const [uUsage, setUUsage] = useState('');
+  const [uDueDate, setUDueDate] = useState('');
+  const [uAccountId, setUAccountId] = useState('');
+  const [uStatus, setUStatus] = useState<'scheduled' | 'paid'>('scheduled');
 
   const summary = useMemo(
     () => calculateMonthlySummary(state.transactions, state.budgets, selectedMonth),
@@ -102,6 +148,31 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
         .filter((t) => t.date.startsWith(selectedMonth))
         .sort((a, b) => b.date.localeCompare(a.date)),
     [state.transactions, selectedMonth],
+  );
+
+  const utilitySummaries = useMemo(
+    () => calculateUtilitySummaries(state.utilityBills ?? []),
+    [state.utilityBills],
+  );
+
+  const utilitySeries = useMemo(
+    () => buildUtilityMonthlySeries(state.utilityBills ?? [], 12, utilityChartMode),
+    [state.utilityBills, utilityChartMode],
+  );
+
+  const hasAnyUtilitySeries = useMemo(
+    () => utilitySeries.some((p) => p.total > 0),
+    [utilitySeries],
+  );
+
+  const sortedUtilityBills = useMemo(
+    () =>
+      [...(state.utilityBills ?? [])].sort(
+        (a, b) =>
+          b.billingMonth.localeCompare(a.billingMonth) ||
+          b.updatedAt.localeCompare(a.updatedAt),
+      ),
+    [state.utilityBills],
   );
 
   const chartData = useMemo(
@@ -139,6 +210,13 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
     const amount = Number(fcAmount);
     const dayOfMonth = Math.min(31, Math.max(1, Number(fcDay) || 25));
     if (!fcTitle.trim() || !Number.isFinite(amount) || amount <= 0 || !fcAccountId) return;
+    const frequency: BillingFrequency = fcCycle === 'monthly' ? 'monthly' : 'bimonthly';
+    const bimonthlyParity: BimonthlyParity | undefined =
+      fcCycle === 'bimonthly_odd'
+        ? 'odd'
+        : fcCycle === 'bimonthly_even'
+          ? 'even'
+          : undefined;
     onAddFixedCost({
       title: fcTitle.trim(),
       amount,
@@ -146,11 +224,40 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
       owner: fcOwner,
       accountId: fcAccountId,
       dayOfMonth,
+      frequency,
+      bimonthlyParity,
       isActive: true,
     });
     setFcTitle('');
     setFcAmount('');
     setShowNewFixedForm(false);
+  };
+
+  const handleUtilitySubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const amount = Number(uAmount.replace(/[^0-9]/g, ''));
+    if (!Number.isFinite(amount) || amount <= 0 || !uMonth) return;
+    const usageNum = uUsage.trim() ? Number(uUsage) : undefined;
+    onUpsertUtilityBill({
+      kind: uKind,
+      providerName: uProvider.trim() || UTILITY_META[uKind].defaultProvider,
+      billingMonth: uMonth,
+      amount,
+      coveredMonths: uCoveredMonths,
+      usageValue:
+        usageNum !== undefined && Number.isFinite(usageNum) && usageNum >= 0
+          ? usageNum
+          : undefined,
+      usageUnit: UTILITY_META[uKind].usageUnit,
+      dueDate: uDueDate || undefined,
+      accountId: uAccountId,
+      status: uStatus,
+      source: 'manual',
+    });
+    setUAmount('');
+    setUUsage('');
+    setUDueDate('');
+    setShowUtilityForm(false);
   };
 
   const handleChangeMonth = (delta: number) => {
@@ -233,16 +340,410 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
         </div>
       </section>
 
+      {/* 1.5 Utilities Management Section (東北電力・ガス・水道 2ヶ月ごと対応) */}
+      <section id="utility-bills-section" className="card">
+        <div className="card-header">
+          <div>
+            <h3 className="card-title">
+              <Zap size={18} />
+              光熱費管理（東北電力・ガス・水道）
+            </h3>
+            <p className="page-subtitle">
+              電気はメール自動/スクショ、ガス・水道（2ヶ月に1回）は郵便検針票の撮影で推移を比較できます
+            </p>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={onOpenScreenshot}
+            >
+              <Camera size={14} />
+              検針票・スクショ読取
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={onOpenEmailImport}
+            >
+              <Mail size={14} />
+              メール本文取込
+            </button>
+            <button
+              id="toggle-utility-form-btn"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setShowUtilityForm((v) => !v)}
+            >
+              <Plus size={14} />
+              光熱費を手入力
+            </button>
+          </div>
+        </div>
+
+        {showUtilityForm && (
+          <form
+            id="utility-manual-form"
+            onSubmit={handleUtilitySubmit}
+            style={{
+              padding: 14,
+              borderRadius: 12,
+              background: 'var(--bg-subtle)',
+              marginBottom: 14,
+            }}
+          >
+            <div className="form-grid form-grid-3">
+              <div className="field">
+                <label className="field-label">種別</label>
+                <select
+                  className="select"
+                  value={uKind}
+                  onChange={(e) => {
+                    const nextKind = e.target.value as UtilityKind;
+                    const meta = UTILITY_META[nextKind];
+                    setUKind(nextKind);
+                    setUProvider(meta.defaultProvider);
+                    setUCoveredMonths(meta.defaultCoveredMonths);
+                  }}
+                >
+                  <option value="electricity">電気（東北電力・毎月）</option>
+                  <option value="gas">ガス（検針票・毎月）</option>
+                  <option value="water">水道（検針票・2ヶ月に1回）</option>
+                </select>
+              </div>
+              <div className="field">
+                <label className="field-label">会社・名称</label>
+                <input
+                  type="text"
+                  className="input"
+                  value={uProvider}
+                  onChange={(e) => setUProvider(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">請求金額（円）</label>
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  className="input tabular-nums"
+                  placeholder="例: 7800"
+                  value={uAmount}
+                  onChange={(e) => setUAmount(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">対象月</label>
+                <input
+                  type="month"
+                  required
+                  className="input"
+                  value={uMonth}
+                  onChange={(e) => setUMonth(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">請求期間</label>
+                <select
+                  className="select"
+                  value={String(uCoveredMonths)}
+                  onChange={(e) =>
+                    setUCoveredMonths(Number(e.target.value) === 2 ? 2 : 1)
+                  }
+                >
+                  <option value="1">1ヶ月分（毎月）</option>
+                  <option value="2">2ヶ月分（水道など隔月）</option>
+                </select>
+              </div>
+              <div className="field">
+                <label className="field-label">支払方法・口座</label>
+                <select
+                  className="select"
+                  value={uAccountId}
+                  onChange={(e) => setUAccountId(e.target.value)}
+                >
+                  <option value="">振込票・コンビニ・現金</option>
+                  {state.accounts
+                    .filter((a) => a.isActive)
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="field">
+                <label className="field-label">引落日・納期限（任意）</label>
+                <input
+                  type="date"
+                  className="input"
+                  value={uDueDate}
+                  onChange={(e) => setUDueDate(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">
+                  使用量（{UTILITY_META[uKind].usageUnit}・任意）
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0}
+                  className="input tabular-nums"
+                  placeholder={uKind === 'electricity' ? '320' : '36'}
+                  value={uUsage}
+                  onChange={(e) => setUUsage(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label className="field-label">支払い状態</label>
+                <select
+                  className="select"
+                  value={uStatus}
+                  onChange={(e) =>
+                    setUStatus(e.target.value === 'paid' ? 'paid' : 'scheduled')
+                  }
+                >
+                  <option value="scheduled">引き落とし・支払予定</option>
+                  <option value="paid">支払済み</option>
+                </select>
+              </div>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowUtilityForm(false)}
+              >
+                キャンセル
+              </button>
+              <button type="submit" className="btn btn-primary btn-sm">
+                保存する
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="kpi-grid" style={{ marginBottom: 14 }}>
+          {utilitySummaries.map((u) => {
+            const meta = UTILITY_META[u.kind];
+            const IconComp =
+              u.kind === 'electricity' ? Zap : u.kind === 'gas' ? Flame : Droplets;
+            return (
+              <div key={u.kind} className="kpi-box">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    marginBottom: 4,
+                  }}
+                >
+                  <div
+                    className="kpi-label"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <IconComp size={14} color={meta.color} />
+                    <span>{u.label}</span>
+                  </div>
+                  <span
+                    className={`pill ${
+                      !u.latestBill
+                        ? 'pill-neutral'
+                        : u.needsCheck
+                          ? 'pill-warning'
+                          : 'pill-safe'
+                    }`}
+                  >
+                    {!u.latestBill ? '未登録' : u.needsCheck ? '確認時期' : '確認済'}
+                  </span>
+                </div>
+                <div className="kpi-value tabular-nums">
+                  {u.latestBill ? formatYen(u.latestBill.amount) : '—'}
+                  {u.latestBill?.coveredMonths === 2 && (
+                    <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--ink-secondary)', marginLeft: 6 }}>
+                      （月 {formatYen(u.monthlyEquivalent)}）
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                  {u.statusMessage}
+                  {u.latestBill?.usageValue !== undefined &&
+                    ` · ${u.latestBill.usageValue}${u.latestBill.usageUnit ?? meta.usageUnit}`}
+                  {u.yoyDiff !== null &&
+                    ` · 前年比 ${formatYen(u.yoyDiff, { showSign: true })}`}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 12-month Utility Stacked Chart */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            marginBottom: 8,
+          }}
+        >
+          <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink-heading)' }}>
+            電気・ガス・水道の1年推移
+          </span>
+          <div className="filter-tabs" role="tablist" aria-label="光熱費グラフ表示切替">
+            <button
+              id="utility-chart-mode-normalized"
+              type="button"
+              className={`filter-tab ${utilityChartMode === 'normalized' ? 'active' : ''}`}
+              onClick={() => setUtilityChartMode('normalized')}
+            >
+              月割換算（水道÷2）
+            </button>
+            <button
+              id="utility-chart-mode-billed"
+              type="button"
+              className={`filter-tab ${utilityChartMode === 'billed' ? 'active' : ''}`}
+              onClick={() => setUtilityChartMode('billed')}
+            >
+              実請求ベース
+            </button>
+          </div>
+        </div>
+
+        <div className="chart-box" id="utility-trend-chart" style={{ height: 240, marginBottom: 14 }}>
+          {!hasAnyUtilitySeries ? (
+            <div
+              style={{
+                height: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                textAlign: 'center',
+                padding: '0 16px',
+                fontSize: 13,
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              電気（東北電力）・ガス・水道（2ヶ月ごと）を登録すると月別の光熱費グラフが表示されます
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={utilitySeries} margin={{ top: 8, right: 10, left: 0, bottom: 4 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E6E1D6" />
+                <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#5C6560' }} />
+                <YAxis
+                  width={48}
+                  tickFormatter={(v) =>
+                    Number(v) >= 10000
+                      ? `${(Number(v) / 10000).toFixed(1)}万`
+                      : `${Math.round(Number(v) / 1000)}千`
+                  }
+                  tick={{ fontSize: 11, fill: '#5C6560' }}
+                />
+                <Tooltip
+                  formatter={(v: unknown) => formatYen(Number(v ?? 0))}
+                  wrapperStyle={{ maxWidth: '88%', zIndex: 20 }}
+                  contentStyle={{
+                    whiteSpace: 'normal',
+                    borderRadius: 12,
+                    border: '1px solid #E6E1D6',
+                    fontSize: 12,
+                  }}
+                />
+                <Legend wrapperStyle={{ fontSize: 12 }} />
+                <Bar dataKey="electricity" name="電気" stackId="u" fill="#D9822B" />
+                <Bar dataKey="gas" name="ガス" stackId="u" fill="#C45B4D" />
+                <Bar dataKey="water" name="水道" stackId="u" fill="#2E7D9B" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+
+        {/* Recorded Utility Bills List */}
+        {sortedUtilityBills.length > 0 && (
+          <div className="list-stack" style={{ maxHeight: 320, overflowY: 'auto' }}>
+            {sortedUtilityBills.map((ub) => {
+              const meta = UTILITY_META[ub.kind];
+              const acc = state.accounts.find((a) => a.id === ub.accountId);
+              const perMonth = Math.round(ub.amount / (ub.coveredMonths || 1));
+              return (
+                <div key={ub.id} className="list-row">
+                  <div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                      <span className="tabular-nums" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                        {ub.billingMonth}
+                      </span>
+                      <span
+                        className="pill"
+                        style={{ background: '#F4F1EA', color: meta.color, fontWeight: 700 }}
+                      >
+                        {meta.shortLabel}
+                      </span>
+                      <span style={{ fontWeight: 700 }}>{ub.providerName}</span>
+                      {ub.coveredMonths === 2 && (
+                        <span className="pill pill-neutral tabular-nums">
+                          2ヶ月分（月{formatYen(perMonth)}）
+                        </span>
+                      )}
+                      <span
+                        className={`pill ${
+                          ub.status === 'paid' ? 'pill-safe' : 'pill-warning'
+                        }`}
+                      >
+                        {ub.status === 'paid' ? '支払済' : '支払予定'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
+                      支払方法: {acc?.name ?? '振込票・コンビニ・現金'}
+                      {ub.dueDate ? ` · 期日 ${formatShortDateJP(ub.dueDate)}` : ''}
+                      {ub.usageValue !== undefined
+                        ? ` · ${ub.usageValue}${ub.usageUnit ?? meta.usageUnit}`
+                        : ''}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <strong className="tabular-nums" style={{ fontSize: 16 }}>
+                      {formatYen(ub.amount)}
+                    </strong>
+                    {ub.status === 'scheduled' && (
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-secondary"
+                        onClick={() => onMarkUtilityBillPaid(ub.id)}
+                      >
+                        <Check size={12} />
+                        支払済にする
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-danger-soft"
+                      onClick={() => onDeleteUtilityBill(ub.id)}
+                      aria-label="光熱費を削除"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* 2. Fixed Costs One-Tap Batch Registration */}
       <section className="card">
         <div className="card-header">
           <div>
             <h3 className="card-title">
               <CalendarCheck2 size={18} />
-              固定費テンプレート（毎月一括登録）
+              固定費テンプレート（毎月・隔月一括登録）
             </h3>
             <p className="page-subtitle">
-              家賃・光熱費・通信費・保険などをワンタップで今月の支出に記録できます
+              家賃・光熱費・通信費・保険（毎月または2ヶ月に1回）をワンタップで今月の支出に記録できます
             </p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -355,7 +856,7 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
                 </select>
               </div>
               <div className="field">
-                <label className="field-label">毎月の引落日</label>
+                <label className="field-label">引落日</label>
                 <input
                   type="number"
                   min={1}
@@ -364,6 +865,23 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
                   value={fcDay}
                   onChange={(e) => setFcDay(e.target.value)}
                 />
+              </div>
+              <div className="field">
+                <label className="field-label">周期</label>
+                <select
+                  id="fixed-cost-cycle-select"
+                  className="select"
+                  value={fcCycle}
+                  onChange={(e) =>
+                    setFcCycle(
+                      e.target.value as 'monthly' | 'bimonthly_odd' | 'bimonthly_even',
+                    )
+                  }
+                >
+                  <option value="monthly">毎月</option>
+                  <option value="bimonthly_odd">2ヶ月に1回（奇数月：1・3・5・7・9・11月）</option>
+                  <option value="bimonthly_even">2ヶ月に1回（偶数月：2・4・6・8・10・12月）</option>
+                </select>
               </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
@@ -401,22 +919,34 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
               const alreadyApplied = state.transactions.some(
                 (t) => t.date.startsWith(selectedMonth) && t.fixedCostId === fc.id,
               );
+              const activeInSelected = isFixedCostActiveInMonth(fc, selectedMonth);
               return (
                 <div key={fc.id} className="list-row">
                   <div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                       <span style={{ fontWeight: 700 }}>{fc.title}</span>
                       <span className="pill pill-neutral">{cat.label}</span>
+                      {fc.frequency === 'bimonthly' && (
+                        <span className="pill pill-neutral">
+                          隔月（{fc.bimonthlyParity === 'odd' ? '奇数月' : '偶数月'}）
+                        </span>
+                      )}
                       {alreadyApplied ? (
                         <span className="pill pill-safe">今月登録済</span>
-                      ) : fc.isActive ? (
-                        <span className="pill pill-warning">今月未登録</span>
-                      ) : (
+                      ) : !fc.isActive ? (
                         <span className="pill pill-neutral">停止中</span>
+                      ) : !activeInSelected ? (
+                        <span className="pill pill-neutral">今月は対象外（隔月）</span>
+                      ) : (
+                        <span className="pill pill-warning">今月未登録</span>
                       )}
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2 }}>
-                      支払元: {acc?.name ?? '未設定'} ／ 毎月{fc.dayOfMonth}日
+                      支払元: {acc?.name ?? '未設定'} ／{' '}
+                      {fc.frequency === 'bimonthly'
+                        ? `${fc.bimonthlyParity === 'odd' ? '奇数月' : '偶数月'}の`
+                        : '毎月'}
+                      {fc.dayOfMonth}日
                     </div>
                   </div>
 

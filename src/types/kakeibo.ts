@@ -105,6 +105,28 @@ export interface CardBill {
   updatedAt: string;
 }
 
+export type UtilityKind = 'electricity' | 'gas' | 'water';
+export type BillingFrequency = 'monthly' | 'bimonthly';
+export type BimonthlyParity = 'odd' | 'even';
+
+export interface UtilityBill {
+  id: string;
+  kind: UtilityKind;
+  providerName: string;
+  billingMonth: string; // YYYY-MM
+  amount: number;
+  coveredMonths: 1 | 2;
+  usageValue?: number;
+  usageUnit?: 'kWh' | 'm3';
+  dueDate?: string; // YYYY-MM-DD
+  accountId?: string;
+  status: 'scheduled' | 'paid';
+  recordedBy: MemberRole;
+  source: InputSource;
+  note?: string;
+  updatedAt: string;
+}
+
 export interface FixedCostTemplate {
   id: string;
   title: string;
@@ -113,6 +135,8 @@ export interface FixedCostTemplate {
   owner: Owner;
   accountId: string;
   dayOfMonth: number;
+  frequency?: BillingFrequency;
+  bimonthlyParity?: BimonthlyParity;
   isActive: boolean;
   note?: string;
   updatedAt: string;
@@ -128,6 +152,7 @@ export interface Transaction {
   owner: Owner;
   accountId?: string;
   fixedCostId?: string;
+  utilityBillId?: string;
   createdBy: MemberRole;
   updatedAt: string;
 }
@@ -153,13 +178,14 @@ export interface HouseholdState {
   budgets: MonthlyBudget[];
   investments: InvestmentAsset[];
   investmentSnapshots: InvestmentSnapshot[];
+  utilityBills: UtilityBill[];
   deletedIds: Record<string, string>;
   updatedAt: string;
 }
 
 export interface WithdrawalSafetyItem {
   id: string;
-  kind: 'card_bill' | 'fixed_cost';
+  kind: 'card_bill' | 'fixed_cost' | 'utility_bill';
   title: string;
   amount: number;
   dueDate: string;
@@ -202,9 +228,14 @@ export interface MonthlySummary {
 }
 
 export interface BatchDetectedItem {
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
   accountId?: string;
   investmentId?: string;
+  utilityKind?: UtilityKind;
+  providerName?: string;
+  coveredMonths?: 1 | 2;
+  usageValue?: number;
+  usageUnit?: 'kWh' | 'm3';
   label: string;
   amount: number;
   dueDate?: string;
@@ -215,7 +246,7 @@ export interface BatchDetectedItem {
 
 export interface ScreenshotAnalysisResult {
   engine: 'gemini' | 'ocr' | 'manual';
-  recordType: 'bank_balance' | 'card_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'utility_bill';
   detectedPreset: BankPresetKey;
   suggestedAccountId: string;
   amount: number | null;

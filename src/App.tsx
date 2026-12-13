@@ -88,6 +88,11 @@ export const App: React.FC = () => {
             onUpdateFixedCost={store.updateFixedCost}
             onDeleteFixedCost={store.deleteFixedCost}
             onUpdateBudget={store.updateBudget}
+            onOpenScreenshot={() => openScreenshot()}
+            onOpenEmailImport={openEmailImport}
+            onUpsertUtilityBill={store.upsertUtilityBill}
+            onMarkUtilityBillPaid={store.markUtilityBillPaid}
+            onDeleteUtilityBill={store.deleteUtilityBill}
           />
         )}
 

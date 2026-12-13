@@ -61,7 +61,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       .map((inv) => `- id: "${inv.id}", name: "${inv.name}", category: "${inv.category}", ticker: "${inv.ticker ?? ''}", broker: "${inv.broker}"`)
       .join('\n');
 
-    const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、または引き落としお知らせメールのスクリーンショットを解析し、正確なJSONを1つ返してください。
+    const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、引き落としお知らせメール、または電気（東北電力等）・ガス・水道の検針票/郵便通知/Web明細のスクリーンショットを解析し、正確なJSONを1つ返してください。
 
 現在の操作ユーザー: ${activeOwnerLabel}
 登録済み口座・カード一覧:
@@ -71,23 +71,29 @@ ${accountListText}
 ${investmentListText || '（未登録）'}
 
 抽出ルール:
-1. 単一の銀行口座なら recordType = "bank_balance"、単一のクレカ請求や引き落とし通知メールなら recordType = "card_bill"。
-2. 金額 (amount) は「普通預金残高」「現在高」「口座残高」「次回お支払い予定金額」「ご請求金額」「引落金額」を整数（円）で抽出してください。ポイントや利用可能枠は絶対に主金額にしないでください。
+1. 単一の銀行口座なら recordType = "bank_balance"、単一のクレカ請求なら recordType = "card_bill"、電気・ガス・水道の検針票/請求明細（郵便・スクショ・よりそうeねっと等）なら recordType = "utility_bill"。
+2. 金額 (amount) は「普通預金残高」「現在高」「口座残高」「次回お支払い予定金額」「ご請求金額」「引落金額」「今回ご請求額」を整数（円）で抽出してください。ポイント、利用可能枠、指針番号、お客様番号は絶対に主金額にしないでください。
 3. 第四北越銀行のように夫・妻の両方に口座がある場合は、現在の操作ユーザー (${activeOwnerLabel}) に合う方の account id を優先してください。
 4. Moneytree一覧、SBI証券の保有株/NISA/iDeCo一覧、または複数明細のある引き落とし通知メールのように「1枚の中に複数の口座・銘柄・明細」がある場合は、batchItems 配列にすべての項目を返してください。
-5. クレジットカードの引き落とし日が読み取れる場合は dueDate ("YYYY-MM-DD") と billingMonth ("YYYY-MM") を返してください。
+5. 光熱費（utility_bill）の場合は、単一画像でも batchItems 配列に 1 件入れ、utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth("YYYY-MM"), coveredMonths(水道や2ヶ月分は 2、通常は 1), usageValue(数値), usageUnit=("kWh"|"m3"), dueDate("YYYY-MM-DD|null") を返してください。
+6. クレジットカードや光熱費の引き落とし日・納期限が読み取れる場合は dueDate ("YYYY-MM-DD") と billingMonth ("YYYY-MM") を返してください。
 
 返すJSONスキーマ:
 {
-  "recordType": "bank_balance" | "card_bill",
+  "recordType": "bank_balance" | "card_bill" | "utility_bill",
   "detectedPreset": "olive_bank" | "olive_card" | "daishi" | "sbi" | "yucho" | "dcard" | "other",
   "suggestedAccountId": "string",
   "amount": number | null,
   "candidates": [{ "amount": number, "label": "string", "score": number }],
   "batchItems": [{
-    "recordType": "bank_balance" | "card_bill" | "investment_value",
+    "recordType": "bank_balance" | "card_bill" | "investment_value" | "utility_bill",
     "accountId": "string | null",
     "investmentId": "string | null",
+    "utilityKind": "electricity" | "gas" | "water" | null,
+    "providerName": "string | null",
+    "coveredMonths": 1 | 2 | null,
+    "usageValue": number | null,
+    "usageUnit": "kWh" | "m3" | null,
     "label": "string",
     "amount": number,
     "dueDate": "YYYY-MM-DD | null",
@@ -141,9 +147,16 @@ ${investmentListText || '（未登録）'}
     const text = payload.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
     const parsed = JSON.parse(text);
 
+    const recordType =
+      parsed.recordType === 'utility_bill'
+        ? 'utility_bill'
+        : parsed.recordType === 'card_bill'
+          ? 'card_bill'
+          : 'bank_balance';
+
     res.status(200).json({
       engine: 'gemini',
-      recordType: parsed.recordType === 'card_bill' ? 'card_bill' : 'bank_balance',
+      recordType,
       detectedPreset: parsed.detectedPreset ?? 'other',
       suggestedAccountId: parsed.suggestedAccountId ?? '',
       amount: typeof parsed.amount === 'number' ? Math.round(parsed.amount) : null,

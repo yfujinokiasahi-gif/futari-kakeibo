@@ -57,14 +57,14 @@ function buildGasTemplate(cfg: SyncConfig): string {
   const key = cfg.supabaseAnonKey.trim() || 'YOUR_SUPABASE_ANON_KEY';
   const code = cfg.syncCode.trim() || 'FUTARI-XXXXXX';
   const pass = cfg.passcode.trim() || 'YOUR_PASSCODE';
-  return `// ふたり家計 - Gmail × GAS 請求メール自動取込 (scripts/gmail-sync.gs)
+  return `// ふたり家計 - Gmail × GAS 請求・光熱費自動取込 (scripts/gmail-sync.gs)
 const CONFIG = {
   SUPABASE_URL: '${url}',
   SUPABASE_ANON_KEY: '${key}',
   SYNC_CODE: '${code}',
   PASSCODE: '${pass}',
   PROCESSED_LABEL: 'ふたり家計/取込済',
-  LOOKBACK_DAYS: 14,
+  LOOKBACK_DAYS: 35,
 };
 
 function sha256Hex_(input) {
@@ -83,15 +83,52 @@ function callSupabaseRpc_(fnName, payload) {
   return JSON.parse(res.getContentText() || '{}');
 }
 
+function extractDueDate_(text, now) {
+  const lines = text.split(/\\r?\\n/);
+  const prioritized = lines.filter((l) => /引落|支払|振替|期日|納期限/.test(l)).concat(lines);
+  for (let i = 0; i < prioritized.length; i++) {
+    const line = prioritized[i];
+    const reiwa = line.match(/(?:令和|R)\\s*(元|\\d{1,2})\\s*[年./-]\\s*(\\d{1,2})\\s*[月./-]\\s*(\\d{1,2})\\s*日?/i);
+    if (reiwa) {
+      const y = 2018 + (reiwa[1] === '元' ? 1 : Number(reiwa[1]));
+      return y + '-' + ('0' + reiwa[2]).slice(-2) + '-' + ('0' + reiwa[3]).slice(-2);
+    }
+    const full = line.match(/(\\d{4})\\s*[年/-]\\s*(\\d{1,2})\\s*[月/-]\\s*(\\d{1,2})\\s*日?/);
+    if (full) {
+      return full[1] + '-' + ('0' + full[2]).slice(-2) + '-' + ('0' + full[3]).slice(-2);
+    }
+    const md = line.match(/(?:^|[^\\d])(\\d{1,2})\\s*[月/]\\s*(\\d{1,2})\\s*日?/);
+    if (md) {
+      const m = Number(md[1]);
+      const y = now.getMonth() + 1 === 12 && m === 1 ? now.getFullYear() + 1 : now.getFullYear();
+      return y + '-' + ('0' + m).slice(-2) + '-' + ('0' + md[2]).slice(-2);
+    }
+  }
+  return '';
+}
+
+function extractBillingMonth_(text, now, fallbackDue) {
+  const pad2 = (n) => ('0' + n).slice(-2);
+  const refM = now.getMonth() + 1;
+  const adBun = text.match(/(\\d{4})\\s*[年./-]\\s*(\\d{1,2})\\s*月\\s*(?:分|ご請求分|請求分|利用分|検針分)/);
+  if (adBun) return adBun[1] + '-' + pad2(Number(adBun[2]));
+  const shortBun = text.match(/(?:^|[^\\d])(\\d{1,2})\\s*月分/);
+  if (shortBun) {
+    const m = Number(shortBun[1]);
+    let y = now.getFullYear();
+    if (m === 12 && refM === 1) y -= 1;
+    else if (m === 1 && refM === 12) y += 1;
+    return y + '-' + pad2(m);
+  }
+  return fallbackDue ? fallbackDue.slice(0, 7) : now.getFullYear() + '-' + pad2(refM);
+}
+
 function parseBillingEmail_(subject, body) {
-  const text = (subject + '\\n' + body).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[：]/g, ':');
-  const dueM = text.match(/(?:口座引落予定日|お?支払(?:い)?(?:予定)?日)\\s*[:\\s]*(\\d{4})\\s*[年/-]\\s*(\\d{1,2})\\s*[月/-]\\s*(\\d{1,2})/);
+  const text = (subject + '\\n' + body).replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0)).replace(/[：]/g, ':').replace(/[，、]/g, ',').replace(/[￥]/g, '¥');
   const now = new Date();
-  const dueDate = dueM
-    ? dueM[1] + '-' + ('0' + dueM[2]).slice(-2) + '-' + ('0' + dueM[3]).slice(-2)
-    : now.getFullYear() + '-' + ('0' + (now.getMonth() + 1)).slice(-2) + '-26';
+  const dueDate = extractDueDate_(text, now) || (now.getFullYear() + '-' + ('0' + (now.getMonth() + 1)).slice(-2) + '-26');
   const items = [];
-  if (/口座引き落としの事前お知らせ|口座引落予定日|引落金額/.test(text)) {
+  if (/口座引き落としの事前お知らせ|口座引落予定日/.test(text) || (/引落金額\\s*:/.test(text) && /内容\\s*:/.test(text))) {
     const blocks = text.indexOf('◆明細') >= 0 ? text.split(/◆明細\\s*\\d*/).slice(1) : [text];
     blocks.forEach((blk) => {
       const mAmt = blk.match(/引落金額\\s*:\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
@@ -99,29 +136,55 @@ function parseBillingEmail_(subject, body) {
       if (!mAmt) return;
       const amount = Number(mAmt[1].replace(/,/g, ''));
       const payee = mC ? mC[1].trim() : '口座引き落とし';
+      if (amount <= 0) return;
+      if (/トウホクデンリョク|東北電力|デンリョク|電力/i.test(payee)) {
+        items.push({ recordType: 'utility_bill', utilityKind: 'electricity', providerName: '東北電力', coveredMonths: 1, usageUnit: 'kWh', accountId: 'acc-olive-bank', amount: amount, dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'SMBC自動取込(' + payee + ')' });
+        return;
+      }
+      if (/ガス|ｶﾞｽ|ﾎｸﾘｸｶﾞｽ|ﾆﾁｶﾞｽ/i.test(payee)) {
+        items.push({ recordType: 'utility_bill', utilityKind: 'gas', providerName: 'ガス', coveredMonths: 1, usageUnit: 'm3', accountId: 'acc-olive-bank', amount: amount, dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'SMBC自動取込(' + payee + ')' });
+        return;
+      }
+      if (/スイドウ|水道|上下水道/i.test(payee)) {
+        items.push({ recordType: 'utility_bill', utilityKind: 'water', providerName: '水道局', coveredMonths: 2, usageUnit: 'm3', accountId: 'acc-olive-bank', amount: amount, dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'SMBC自動取込(' + payee + ')' });
+        return;
+      }
       const accId = /dカード|ドコモ|nttファイナンス/i.test(payee) ? 'acc-dcard-wife' : 'acc-olive-card';
-      if (amount > 0) items.push({ accountId: accId, amount: amount, dueDate: dueDate, note: 'GAS自動取込(' + payee + ')' });
+      items.push({ recordType: 'card_bill', accountId: accId, amount: amount, dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'GAS自動取込(' + payee + ')' });
     });
+    if (items.length > 0) return items;
+  } else if (/東北電力|よりそうeねっと|tohoku-epco/i.test(text) || (/電気料金/.test(text) && /お知らせ|確定|ご請求|お支払/.test(text))) {
+    const exactDue = extractDueDate_(text, now);
+    const bm = extractBillingMonth_(text, now, exactDue || dueDate);
+    const cleaned = text.split(/\\r?\\n/).filter((l) => !/ポイント|\\bpt\\b|内消費税|前年|前回|前月/i.test(l) || /請求|合計|支払|引落/.test(l)).join('\\n').replace(/\\d+(?:,\\d{3})*(?:\\.\\d+)?\\s*kwh/gi, ' ');
+    const mAmt = cleaned.match(/(?:今回)?(?:ご?請求(?:予定)?(?:金額|額)|電気料金(?:合計)?|料金合計|お?支払(?:い)?(?:予定)?(?:金額|額)|引落(?:予定)?(?:金額|額))\\s*[:]?\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/) || cleaned.match(/([\\d,]+)\\s*円/);
+    const mKwh = text.match(/(\\d{1,5}(?:,\\d{3})*(?:\\.\\d+)?)\\s*kwh/i);
+    if (mAmt) {
+      const amount = Number(mAmt[1].replace(/,/g, ''));
+      if (amount > 0) items.push({ recordType: 'utility_bill', utilityKind: 'electricity', providerName: '東北電力', coveredMonths: 1, usageValue: mKwh ? Number(mKwh[1].replace(/,/g, '')) : undefined, usageUnit: 'kWh', amount: amount, dueDate: exactDue || '', billingMonth: bm, note: '東北電力メール自動取込' });
+    }
   } else if (/dカード|ドコモ/i.test(text) && /請求|支払/.test(text)) {
     const cleaned = text.split(/\\r?\\n/).filter((l) => !/ポイント|pt\\b/i.test(l)).join('\\n');
     const mAmt = cleaned.match(/(?:請求|支払)[金額予定]*\\s*[:]?\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
-    if (mAmt) items.push({ accountId: 'acc-dcard-wife', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, note: 'GAS自動取込(dカード)' });
+    if (mAmt) items.push({ recordType: 'card_bill', accountId: 'acc-dcard-wife', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'GAS自動取込(dカード)' });
   } else if (/vpass|三井住友カード|olive/i.test(text) && /請求|支払/.test(text)) {
     const mAmt = text.match(/(?:お?支払(?:い)?(?:予定)?金額|ご?請求金額)\\s*[:]?\\s*[¥\\\\]?\\s*([\\d,]+)\\s*円?/);
-    if (mAmt) items.push({ accountId: 'acc-olive-card', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, note: 'GAS自動取込(Vpass)' });
+    if (mAmt) items.push({ recordType: 'card_bill', accountId: 'acc-olive-card', amount: Number(mAmt[1].replace(/,/g, '')), dueDate: dueDate, billingMonth: dueDate.slice(0, 7), note: 'GAS自動取込(Vpass)' });
   }
   return items;
 }
 
 function syncBillingEmailsToSupabase() {
   const label = GmailApp.getUserLabelByName(CONFIG.PROCESSED_LABEL) || GmailApp.createLabel(CONFIG.PROCESSED_LABEL);
-  const query = '(from:SMBC_service@dn.smbc.co.jp OR subject:口座引き落としの事前お知らせ OR subject:dカード OR subject:Vpass) -label:"' + CONFIG.PROCESSED_LABEL + '" newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
+  const query = '(from:SMBC_service@dn.smbc.co.jp OR from:tohoku-epco.co.jp OR subject:口座引き落としの事前お知らせ OR subject:dカード OR subject:Vpass OR subject:東北電力 OR subject:よりそうeねっと OR subject:電気料金 OR subject:ガス料金 OR subject:水道料金) -label:"' + CONFIG.PROCESSED_LABEL + '" newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
   const threads = GmailApp.search(query, 0, 20);
   const parsed = [];
+  const pendingThreads = [];
   threads.forEach((th) => {
     const msg = th.getMessages().pop();
     const hits = parseBillingEmail_(msg.getSubject(), msg.getPlainBody());
-    hits.forEach((h) => parsed.push({ hit: h, thread: th }));
+    if (hits.length > 0) pendingThreads.push(th);
+    hits.forEach((h) => parsed.push({ hit: h }));
   });
   if (parsed.length === 0) return;
   const cleanCode = CONFIG.SYNC_CODE.toUpperCase().trim();
@@ -130,8 +193,26 @@ function syncBillingEmailsToSupabase() {
   if (!pull.ok || !pull.state) throw new Error('Supabase pull failed: ' + pull.error);
   const st = pull.state;
   st.cardBills = st.cardBills || [];
+  st.utilityBills = st.utilityBills || [];
+  st.transactions = st.transactions || [];
   const nowIso = new Date().toISOString();
-  parsed.forEach(({ hit, thread }) => {
+  parsed.forEach(({ hit }) => {
+    if (hit.recordType === 'utility_bill') {
+      const billId = 'util-' + hit.utilityKind + '-' + hit.billingMonth;
+      const uIdx = st.utilityBills.findIndex((b) => b.id === billId || (b.kind === hit.utilityKind && b.billingMonth === hit.billingMonth));
+      const existing = uIdx >= 0 ? st.utilityBills[uIdx] : null;
+      const resolvedId = existing ? existing.id : billId;
+      const billObj = { id: resolvedId, kind: hit.utilityKind, providerName: hit.providerName || '東北電力', billingMonth: hit.billingMonth, amount: hit.amount, coveredMonths: hit.coveredMonths || (hit.utilityKind === 'water' ? 2 : 1), usageValue: hit.usageValue !== undefined ? hit.usageValue : (existing && existing.usageValue), usageUnit: hit.usageUnit || (hit.utilityKind === 'electricity' ? 'kWh' : 'm3'), dueDate: hit.dueDate || (existing && existing.dueDate) || undefined, accountId: hit.accountId || (existing && existing.accountId) || undefined, status: (existing && existing.status) || 'scheduled', recordedBy: 'husband', source: 'email', note: hit.note, updatedAt: nowIso };
+      if (uIdx >= 0) st.utilityBills[uIdx] = billObj;
+      else st.utilityBills.push(billObj);
+      const txId = 'tx-' + resolvedId;
+      const tIdx = st.transactions.findIndex((t) => t.id === txId || t.utilityBillId === resolvedId);
+      const shortK = hit.utilityKind === 'electricity' ? '電気' : hit.utilityKind === 'gas' ? 'ガス' : '水道';
+      const txObj = { id: tIdx >= 0 ? st.transactions[tIdx].id : txId, type: 'expense', title: shortK + '（' + billObj.providerName + (billObj.coveredMonths === 2 ? '・2ヶ月分' : '') + '）', amount: hit.amount, date: billObj.dueDate || (hit.billingMonth + '-25'), categoryId: 'utilities', owner: 'shared', accountId: billObj.accountId || undefined, utilityBillId: resolvedId, createdBy: 'husband', updatedAt: nowIso };
+      if (tIdx >= 0) st.transactions[tIdx] = txObj;
+      else st.transactions.push(txObj);
+      return;
+    }
     const bm = hit.dueDate.slice(0, 7);
     const idx = st.cardBills.findIndex((b) => b.accountId === hit.accountId && b.billingMonth === bm && b.status === 'scheduled');
     if (idx >= 0) {
@@ -140,11 +221,11 @@ function syncBillingEmailsToSupabase() {
     } else {
       st.cardBills.push({ id: 'bill-gas-' + Date.now() + '-' + Math.floor(Math.random() * 1000), accountId: hit.accountId, billingMonth: bm, amount: hit.amount, dueDate: hit.dueDate, status: 'scheduled', recordedBy: 'husband', source: 'email', note: hit.note, updatedAt: nowIso });
     }
-    thread.addLabel(label);
   });
   st.updatedAt = nowIso;
   const push = callSupabaseRpc_('sync_push_household', { p_sync_code: cleanCode, p_passcode_hash: hash, p_state: st, p_expected_version: pull.version });
   if (!push.ok) throw new Error('Supabase push failed: ' + push.error);
+  pendingThreads.forEach((th) => th.addLabel(label));
 }`;
 }
 
@@ -662,7 +743,7 @@ export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
         <div className="card-header">
           <h3 className="card-title">
             <Mail size={18} />
-            請求メール自動取込（Gmail × GAS 連携・完全無料）
+            請求・電気代メール自動取込（Gmail × GAS 連携・完全無料）
           </h3>
           <button
             type="button"
@@ -674,7 +755,7 @@ export const SyncSettingsView: React.FC<SyncSettingsViewProps> = ({
         </div>
 
         <p style={{ fontSize: 13, color: 'var(--ink-secondary)', margin: '0 0 10px' }}>
-          三井住友銀行の「口座引き落としの事前お知らせ」、Vpass、dカード GOLD のメールから、Google Apps Script（無料）を使って毎日自動で請求予定を反映できます。
+          三井住友銀行の「口座引き落としの事前お知らせ」、Vpass、dカード GOLD に加えて、<strong>東北電力（よりそうeねっと）</strong>の電気料金メールから毎日自動で請求・光熱費を反映できます（メールに金額記載がない場合は、よりそうeねっと画面のスクショ読取も使えます）。
         </p>
 
         <ol style={{ fontSize: 13, color: 'var(--ink-primary)', paddingLeft: 20, margin: '0 0 12px', lineHeight: 1.7 }}>

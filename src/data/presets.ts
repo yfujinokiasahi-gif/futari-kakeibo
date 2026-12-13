@@ -10,6 +10,7 @@ import {
   InvestmentSnapshot,
   MonthlyBudget,
   Transaction,
+  UtilityBill,
 } from '../types/kakeibo';
 
 export const CATEGORIES: CategoryDef[] = [
@@ -274,6 +275,7 @@ export function createBlankHouseholdState(now = new Date()): HouseholdState {
     budgets: createZeroBudgets(ts),
     investments: [],
     investmentSnapshots: [],
+    utilityBills: [],
     deletedIds: {},
     updatedAt: ts,
   };
@@ -628,6 +630,74 @@ export function createDemoHouseholdState(now = new Date()): HouseholdState {
     });
   });
 
+  const utilityBills: UtilityBill[] = [];
+  for (let offset = -12; offset <= 0; offset++) {
+    const bm = formatMonthOffset(now, offset);
+    const monthNum = Number(bm.split('-')[1]);
+    // 電気（東北電力・毎月）: 冬高めの合成推移
+    const seasonalElec = [14800, 14200, 12500, 10200, 9100, 9400, 11800, 13200, 11400, 9600, 10800, 12600][monthNum - 1];
+    const elecUsage = Math.round(seasonalElec / 34);
+    utilityBills.push({
+      id: `util-demo-elec-${bm}`,
+      kind: 'electricity',
+      providerName: '東北電力',
+      billingMonth: bm,
+      amount: seasonalElec,
+      coveredMonths: 1,
+      usageValue: elecUsage,
+      usageUnit: 'kWh',
+      dueDate: formatYmdInMonth(now, offset, 26),
+      accountId: 'acc-olive-card',
+      status: 'paid',
+      recordedBy: 'husband',
+      source: 'email',
+      note: 'デモ用サンプル（東北電力）',
+      updatedAt: ts,
+    });
+
+    // ガス（毎月）
+    const seasonalGas = [8400, 8100, 7200, 5800, 4900, 4400, 4100, 3900, 4300, 5200, 6400, 7600][monthNum - 1];
+    utilityBills.push({
+      id: `util-demo-gas-${bm}`,
+      kind: 'gas',
+      providerName: 'ガス（検針票）',
+      billingMonth: bm,
+      amount: seasonalGas,
+      coveredMonths: 1,
+      usageValue: Math.round(seasonalGas / 160),
+      usageUnit: 'm3',
+      dueDate: formatYmdInMonth(now, offset, 27),
+      accountId: '',
+      status: 'paid',
+      recordedBy: 'wife',
+      source: 'screenshot_ocr',
+      note: 'デモ用サンプル（郵便検針票）',
+      updatedAt: ts,
+    });
+
+    // 水道（2ヶ月に1回：偶数月請求サンプル）
+    if (monthNum % 2 === 0) {
+      const waterAmount = 7400 + (monthNum === 8 ? 800 : 0);
+      utilityBills.push({
+        id: `util-demo-water-${bm}`,
+        kind: 'water',
+        providerName: '水道局（2ヶ月分）',
+        billingMonth: bm,
+        amount: waterAmount,
+        coveredMonths: 2,
+        usageValue: 36,
+        usageUnit: 'm3',
+        dueDate: formatYmdInMonth(now, offset, 27),
+        accountId: '',
+        status: 'paid',
+        recordedBy: 'wife',
+        source: 'screenshot_ocr',
+        note: 'デモ用サンプル（2ヶ月分郵便）',
+        updatedAt: ts,
+      });
+    }
+  }
+
   return {
     coupleNames: { husband: '私', wife: '妻' },
     accounts,
@@ -638,6 +708,7 @@ export function createDemoHouseholdState(now = new Date()): HouseholdState {
     budgets: createDefaultBudgets(ts),
     investments,
     investmentSnapshots,
+    utilityBills,
     deletedIds: {},
     updatedAt: ts,
   };

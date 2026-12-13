@@ -5,16 +5,20 @@ import {
   Camera,
   CheckCircle2,
   CreditCard,
+  Droplets,
   Edit3,
+  Flame,
   PlusCircle,
   TrendingDown,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
 import {
   calculateCombinedYoYOverview,
   calculateInvestmentOverview,
   calculateMonthlyAssetChange,
   calculateMonthlySummary,
+  calculateUtilitySummaries,
   calculateWithdrawalSafety,
   formatMonthJP,
   formatPercentSigned,
@@ -24,6 +28,7 @@ import {
   getCurrentMonth,
   getLatestBalances,
   getPendingFixedCostsForMonth,
+  UTILITY_META,
 } from '../lib/finance';
 import { HouseholdState } from '../types/kakeibo';
 import { NavTab } from './Navigation';
@@ -67,6 +72,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
     [state.accounts, state.snapshots, state.investments, state.investmentSnapshots],
   );
 
+  const utilitySummaries = useMemo(
+    () => calculateUtilitySummaries(state.utilityBills ?? []),
+    [state.utilityBills],
+  );
+  const utilityMonthlyTotal = utilitySummaries.reduce((s, u) => s + u.monthlyEquivalent, 0);
+
   const activeInvestments = useMemo(
     () => (state.investments ?? []).filter((inv) => inv.isActive),
     [state.investments],
@@ -88,8 +99,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         state.snapshots,
         state.cardBills,
         state.fixedCosts,
+        undefined,
+        state.utilityBills ?? [],
       ),
-    [state.accounts, state.snapshots, state.cardBills, state.fixedCosts],
+    [state.accounts, state.snapshots, state.cardBills, state.fixedCosts, state.utilityBills],
   );
 
   const latestMap = useMemo(
@@ -318,7 +331,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </section>
       ) : state.snapshots.length === 0 &&
         state.cardBills.length === 0 &&
-        state.fixedCosts.length === 0 ? (
+        state.fixedCosts.length === 0 &&
+        (state.utilityBills ?? []).length === 0 ? (
         <section
           id="onboarding-empty-panel"
           className="alert-panel"
@@ -424,6 +438,102 @@ export const HomeView: React.FC<HomeViewProps> = ({
             まだSBI証券の銘柄が登録されていません。「銘柄管理・詳細」から個別株・NISA・iDeCoを追加できます。
           </p>
         )}
+      </section>
+
+      {/* 2.6 Utilities Check Card (東北電力・ガス・水道) */}
+      <section id="home-utilities-card" className="card" aria-label="光熱費チェック">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">光熱費チェック（電気・ガス・水道）</h2>
+            <p className="page-subtitle">
+              東北電力はメール自動/スクショ、ガス・水道（2ヶ月に1回）は郵便検針票の撮影で管理できます
+            </p>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <span className="pill pill-neutral tabular-nums">
+              月換算合計: {formatYen(utilityMonthlyTotal)} / 月
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              onClick={() => onOpenScreenshot()}
+            >
+              <Camera size={13} />
+              検針票・スクショ読取
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-secondary"
+              onClick={() => onNavigate('budget')}
+            >
+              履歴・グラフ <ArrowRight size={13} />
+            </button>
+          </div>
+        </div>
+
+        <div className="kpi-grid">
+          {utilitySummaries.map((u) => {
+            const meta = UTILITY_META[u.kind];
+            const IconComp =
+              u.kind === 'electricity' ? Zap : u.kind === 'gas' ? Flame : Droplets;
+            return (
+              <div key={u.kind} className="kpi-box">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 6,
+                    marginBottom: 4,
+                  }}
+                >
+                  <div
+                    className="kpi-label"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <IconComp size={14} color={meta.color} />
+                    <span>{u.label}</span>
+                  </div>
+                  <span
+                    className={`pill ${
+                      !u.latestBill
+                        ? 'pill-neutral'
+                        : u.needsCheck
+                          ? 'pill-warning'
+                          : 'pill-safe'
+                    }`}
+                  >
+                    {!u.latestBill ? '未登録' : u.needsCheck ? '確認時期' : '確認済'}
+                  </span>
+                </div>
+
+                <div className="kpi-value tabular-nums">
+                  {u.latestBill ? formatYen(u.latestBill.amount) : '—'}
+                  {u.latestBill?.coveredMonths === 2 && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 500,
+                        color: 'var(--ink-secondary)',
+                        marginLeft: 6,
+                      }}
+                    >
+                      （月 {formatYen(u.monthlyEquivalent)}）
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                  {u.statusMessage}
+                  {u.latestBill?.usageValue !== undefined &&
+                    ` · ${u.latestBill.usageValue}${u.latestBill.usageUnit ?? meta.usageUnit}`}
+                  {u.yoyDiff !== null &&
+                    ` · 前年比 ${formatYen(u.yoyDiff, { showSign: true })}`}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </section>
 
       {/* 3. Bank Accounts Overview */}

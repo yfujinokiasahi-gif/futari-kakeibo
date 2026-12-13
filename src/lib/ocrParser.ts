@@ -5,6 +5,7 @@ import {
   InvestmentAsset,
   MemberRole,
   ScreenshotAnalysisResult,
+  UtilityKind,
 } from '../types/kakeibo';
 import { parseBillingEmailText } from './emailParser';
 
@@ -17,7 +18,11 @@ export function normalizeJapaneseNumberText(input: string): string {
     .replace(/[－−]/g, '-')
     .replace(/[：]/g, ':')
     .replace(/[／]/g, '/')
-    .replace(/\u3000/g, ' ');
+    .replace(/\u3000/g, ' ')
+    .replace(
+      /([\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF々ー・])[ \t]+(?=[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF々ー・])/g,
+      '$1',
+    );
 }
 
 export interface BankDetection {
@@ -33,7 +38,7 @@ export function detectBankAndKind(
   const lower = normalizedText.toLowerCase();
 
   // Credit cards first so Olive Credit vs Olive Bank and dカード GOLD are accurately separated
-  if (/dカード|d\s*card|ドコモ|docomo|d払い/i.test(normalizedText)) {
+  if (/d\s*カード|d\s*card|ドコモ|docomo|d払い/i.test(normalizedText)) {
     const isCardTerm = /請求|支払|引落|ご利用|確定|確定額|口座振替/.test(normalizedText);
     return {
       preset: 'dcard',
@@ -212,11 +217,25 @@ export function extractDueDate(
   const lines = normalizedText.split(/\r?\n/);
   // Prefer lines mentioning payment date
   const prioritized = [
-    ...lines.filter((l) => /引落|支払|振替|期日/.test(l)),
+    ...lines.filter((l) => /引落|支払|振替|期日|納期限/.test(l)),
     ...lines,
   ];
 
   for (const line of prioritized) {
+    // 令和8年12月10日 / 令和元年12月10日 / R8.12.10
+    const reiwa = line.match(
+      /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?/i,
+    );
+    if (reiwa) {
+      const eraYear = reiwa[1] === '元' ? 1 : Number(reiwa[1]);
+      const y = 2018 + eraYear;
+      const m = Number(reiwa[2]);
+      const d = Number(reiwa[3]);
+      if (y >= 2019 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
     // 2026年12月10日 or 2026/12/10 or 2026-12-10
     const full = line.match(/(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/);
     if (full) {
@@ -244,6 +263,164 @@ export function extractDueDate(
   }
 
   return undefined;
+}
+
+export function extractBillingMonth(
+  normalizedText: string,
+  referenceDate = new Date(),
+  fallbackDueDate?: string,
+): { billingMonth: string; isTwoMonthSpan: boolean } {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const refM = referenceDate.getMonth() + 1;
+
+  // 1. 2ヶ月分表記（例: 令和8年10〜11月分, 2026年10・11月分, 10月〜11月分, 10・11月分）
+  const spanReiwa = normalizedText.match(
+    /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]?\s*(\d{1,2})\s*月?\s*[〜~\-・\/]\s*(\d{1,2})\s*月\s*(?:分|請求|検針|使用)?/i,
+  );
+  if (spanReiwa) {
+    let y = 2018 + (spanReiwa[1] === '元' ? 1 : Number(spanReiwa[1]));
+    const m1 = Number(spanReiwa[2]);
+    const m2 = Number(spanReiwa[3]);
+    if (m1 >= 1 && m1 <= 12 && m2 >= 1 && m2 <= 12) {
+      if (m1 > m2) y += 1;
+      return { billingMonth: `${y}-${pad2(m2)}`, isTwoMonthSpan: true };
+    }
+  }
+
+  const spanAd = normalizedText.match(
+    /(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月?\s*[〜~\-・]\s*(\d{1,2})\s*月\s*(?:分|請求|検針|使用)/,
+  );
+  if (spanAd) {
+    let y = spanAd[1] ? Number(spanAd[1]) : referenceDate.getFullYear();
+    const m1 = Number(spanAd[2]);
+    const m2 = Number(spanAd[3]);
+    if (m1 >= 1 && m1 <= 12 && m2 >= 1 && m2 <= 12) {
+      if (spanAd[1]) {
+        if (m1 > m2) y += 1;
+      } else if (m1 > m2 && refM === 12) {
+        y += 1;
+      } else if (m2 === 12 && refM === 1) {
+        y -= 1;
+      }
+      return { billingMonth: `${y}-${pad2(m2)}`, isTwoMonthSpan: true };
+    }
+  }
+
+  // 2. 明示的な「〜月分」（令和 / 西暦）
+  const reiwaBun = normalizedText.match(
+    /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*月\s*(?:分|ご請求分|請求分|利用分|検針分)/i,
+  );
+  if (reiwaBun) {
+    const y = 2018 + (reiwaBun[1] === '元' ? 1 : Number(reiwaBun[1]));
+    const m = Number(reiwaBun[2]);
+    if (m >= 1 && m <= 12) {
+      return { billingMonth: `${y}-${pad2(m)}`, isTwoMonthSpan: false };
+    }
+  }
+
+  const adBun = normalizedText.match(
+    /(\d{4})\s*[年./-]\s*(\d{1,2})\s*月\s*(?:分|ご請求分|請求分|利用分|検針分)/,
+  );
+  if (adBun) {
+    const y = Number(adBun[1]);
+    const m = Number(adBun[2]);
+    if (y >= 2020 && y <= 2050 && m >= 1 && m <= 12) {
+      return { billingMonth: `${y}-${pad2(m)}`, isTwoMonthSpan: false };
+    }
+  }
+
+  // 3. ラベル付き対象月
+  const labeledMonth = normalizedText.match(
+    /(?:対象月|請求月|ご請求月|利用月|検針月)\s*[:\s]*(?:(\d{4})\s*[年./-]\s*)?(\d{1,2})\s*月?/,
+  );
+  if (labeledMonth) {
+    let y = labeledMonth[1] ? Number(labeledMonth[1]) : referenceDate.getFullYear();
+    const m = Number(labeledMonth[2]);
+    if (m >= 1 && m <= 12) {
+      if (!labeledMonth[1]) {
+        if (m === 12 && refM === 1) y -= 1;
+        else if (m === 1 && refM === 12) y += 1;
+      }
+      return { billingMonth: `${y}-${pad2(m)}`, isTwoMonthSpan: false };
+    }
+  }
+
+  // 4. 短縮「○月分」
+  const shortBun = normalizedText.match(/(?<!\d)(\d{1,2})\s*月分/);
+  if (shortBun) {
+    const m = Number(shortBun[1]);
+    if (m >= 1 && m <= 12) {
+      let y = referenceDate.getFullYear();
+      if (m === 12 && refM === 1) y -= 1;
+      else if (m === 1 && refM === 12) y += 1;
+      return { billingMonth: `${y}-${pad2(m)}`, isTwoMonthSpan: false };
+    }
+  }
+
+  // 5. 日付の「日」が続かない令和・西暦年月
+  const reiwaYm = normalizedText.match(
+    /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*月(?!\s*\d{1,2}\s*日)/i,
+  );
+  if (reiwaYm) {
+    const y = 2018 + (reiwaYm[1] === '元' ? 1 : Number(reiwaYm[1]));
+    const m = Number(reiwaYm[2]);
+    if (m >= 1 && m <= 12) {
+      return { billingMonth: `${y}-${pad2(m)}`, isTwoMonthSpan: false };
+    }
+  }
+
+  if (fallbackDueDate && /^\d{4}-\d{2}/.test(fallbackDueDate)) {
+    return { billingMonth: fallbackDueDate.slice(0, 7), isTwoMonthSpan: false };
+  }
+
+  return {
+    billingMonth: `${referenceDate.getFullYear()}-${pad2(refM)}`,
+    isTwoMonthSpan: false,
+  };
+}
+
+export function extractUtilityUsage(
+  normalizedText: string,
+  kind: UtilityKind,
+): { usageValue?: number; usageUnit: 'kWh' | 'm3' } {
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (kind === 'electricity') {
+    const preferred = [
+      ...lines.filter((l) => /使用電力量|ご使用量|使用量/.test(l)),
+      ...lines,
+    ];
+    for (const line of preferred) {
+      const m = line.match(/(\d{1,5}(?:,\d{3})*(?:\.\d+)?)\s*k\s*w\s*h/i);
+      if (m) {
+        const val = Number(m[1].replace(/,/g, ''));
+        if (Number.isFinite(val) && val >= 0) {
+          return { usageValue: val, usageUnit: 'kWh' };
+        }
+      }
+    }
+    return { usageUnit: 'kWh' };
+  }
+
+  const nonPointer = lines.filter((l) => !/指針/.test(l));
+  const preferred = [
+    ...nonPointer.filter((l) => /ご使用水量|ご使用量|使用水量|使用量/.test(l)),
+    ...nonPointer,
+    ...lines,
+  ];
+  for (const line of preferred) {
+    const m = line.match(/(\d{1,5}(?:,\d{3})*(?:\.\d+)?)\s*(?:m\s*[3³]|㎥|立方メートル)/i);
+    if (m) {
+      const val = Number(m[1].replace(/,/g, ''));
+      if (Number.isFinite(val) && val >= 0) {
+        return { usageValue: val, usageUnit: 'm3' };
+      }
+    }
+  }
+  return { usageUnit: 'm3' };
 }
 
 export function matchAccountIdFromPreset(
@@ -600,6 +777,294 @@ export function parseMultiEntryOcrText(
   return items;
 }
 
+export function parseUtilitySlipOcrText(
+  normalizedText: string,
+  accounts: Account[],
+  activeOwner: MemberRole,
+  referenceDate = new Date(),
+): {
+  item: BatchDetectedItem;
+  candidates: AmountCandidate[];
+  providerLabel: string;
+} | null {
+  const isWater = /水道料金|上下水道|下水道使用料|水道局|ご使用水量|使用水量|水道使用量|水道メータ|水栓番号/.test(
+    normalizedText,
+  );
+  const isGas =
+    /ガス料金|都市ガス|プロパンガス|LP\s*ガス|LPG|ガス(?:ご?使用量|料金)|北陸ガス|東京ガス|大阪ガス|東邦ガス|西部ガス|蒲原ガス|越後天然ガス|ニチガス|京葉ガス|静岡ガス|(?:ガス.*検針|検針.*ガス)/i.test(
+      normalizedText,
+    );
+  const isElectric =
+    /東北電力|よりそう\s*e\s*ねっと|tohoku-epco|電気料金|電気(?:ご?使用量|使用量)|使用電力量|従量電灯|よりそう[＋+]/i.test(
+      normalizedText,
+    ) ||
+    (/\bk\s*w\s*h\b/i.test(normalizedText) && /料金|請求|支払|引落|検針|使用/.test(normalizedText));
+
+  if (!isWater && !isGas && !isElectric) {
+    return null;
+  }
+
+  const kind: UtilityKind = isWater ? 'water' : isGas ? 'gas' : 'electricity';
+
+  let providerName =
+    kind === 'electricity' ? '東北電力' : kind === 'gas' ? 'ガス' : '水道局';
+  if (kind === 'electricity') {
+    if (!/東北電力|よりそう\s*e\s*ねっと|tohoku-epco/i.test(normalizedText)) {
+      const m = normalizedText.match(/([^\s　]+電力)/);
+      providerName = m ? m[1].slice(0, 20) : '電気';
+    }
+  } else if (kind === 'gas') {
+    const known = normalizedText.match(
+      /(北陸ガス|東京ガス|大阪ガス|東邦ガス|西部ガス|蒲原ガス|越後天然ガス|ニチガス|京葉ガス|静岡ガス)/,
+    );
+    if (known) {
+      providerName = known[1];
+    } else {
+      const m = normalizedText.match(/([一-龥ァ-ヶーA-Za-z]{2,12}ガス)/);
+      if (m && !/プロパン|都市/.test(m[1])) {
+        providerName = m[1];
+      }
+    }
+  } else {
+    const m = normalizedText.match(
+      /([一-龥]{2,8}(?:都|道|府|県|市|区|町|村)\s*(?:上下)?水道(?:局|部|課|事業)?)/,
+    );
+    if (m) {
+      providerName = m[1].replace(/\s+/g, '').slice(0, 20);
+    }
+  }
+
+  const dueDate = extractDueDate(normalizedText, referenceDate);
+  const { billingMonth, isTwoMonthSpan } = extractBillingMonth(
+    normalizedText,
+    referenceDate,
+    dueDate,
+  );
+  const coveredMonths: 1 | 2 =
+    kind === 'water' || isTwoMonthSpan || /2\s*[ヶかカヵ]月|隔月/.test(normalizedText)
+      ? 2
+      : 1;
+  const { usageValue, usageUnit } = extractUtilityUsage(normalizedText, kind);
+
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const highKw =
+    /(?:今回)?ご?請求(?:予定)?(?:金額|額)|請求合計|料金合計|お?支払(?:い)?(?:予定)?(?:金額|額)|口座振替(?:予定)?(?:金額|額)|引落(?:予定)?(?:金額|額)|納入(?:金額|額)|合\s*計/;
+  const medKw = /(?:電気|ガス|上下水道|水道)(?:ご?使用)?料金/;
+  const penaltyKw =
+    /基本料金|従量料金|燃料費調整|原料費調整|再エネ|再生可能|消費税|内消費税|うち消費税|下水道使用料|前回|前年|ポイント|\bpt\b/i;
+
+  const scored = new Map<number, AmountCandidate>();
+  let hasExplicitTotal = false;
+
+  const numPattern = /(\d{1,3}(?:,\d{3})+|\d{3,7})\s*(円|kwh|m3|m³|㎥|立方|a|w|v|pt|ポイント|%|％|日間|日分|口径|回)?/gi;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (
+      /指針|お客様番号|お客さま番号|供給地点|水栓番号|検針番号|契約番号|照会番号|tel|電話/i.test(
+        rawLine,
+      ) &&
+      !/請求|支払|引落|合計/.test(rawLine)
+    ) {
+      continue;
+    }
+
+    const line = rawLine
+      .replace(/[（(][0-9A-Za-z]{4,6}[）)]/g, ' ')
+      .replace(/\d{4}[/-]\d{1,2}[/-]\d{1,2}/g, ' ')
+      .replace(/\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/g, ' ')
+      .replace(/(?:令和|R)\s*(?:元|\d{1,2})\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?/gi, ' ')
+      .replace(/,\s+(?=\d{3})/g, ',')
+      .replace(/(\d{1,3})\.(\d{3})(?!\d)/g, '$1,$2');
+    const prevLine = i > 0 ? lines[i - 1] : '';
+
+    let match: RegExpExecArray | null;
+    numPattern.lastIndex = 0;
+    while ((match = numPattern.exec(line)) !== null) {
+      const unit = (match[2] ?? '').toLowerCase();
+      if (
+        unit === 'kwh' ||
+        unit === 'm3' ||
+        unit === 'm³' ||
+        unit === '㎥' ||
+        unit === '立方' ||
+        unit === 'a' ||
+        unit === 'w' ||
+        unit === 'v' ||
+        unit === 'pt' ||
+        unit === 'ポイント' ||
+        unit === '%' ||
+        unit === '％' ||
+        unit === '日間' ||
+        unit === '日分' ||
+        unit === '口径' ||
+        unit === '回'
+      ) {
+        continue;
+      }
+
+      const rawDigits = match[1].replace(/,/g, '');
+      const hasComma = match[1].includes(',');
+      const nearBefore = line.slice(Math.max(0, match.index - 20), match.index);
+      const hasYenPrefix = /[¥\\]\s*$/.test(nearBefore);
+      const hasCurrency = unit === '円' || hasYenPrefix;
+
+      if (!hasComma && !hasCurrency) {
+        if (rawDigits.length === 4 && Number(rawDigits) >= 1990 && Number(rawDigits) <= 2100) {
+          continue;
+        }
+        if (rawDigits.length >= 6) {
+          continue;
+        }
+      }
+
+      const beforeChar = line[match.index - 1] ?? '';
+      const afterChar = line[match.index + match[0].length] ?? '';
+      if (
+        beforeChar === '/' ||
+        afterChar === '/' ||
+        afterChar === ':' ||
+        beforeChar === ':' ||
+        afterChar === '年' ||
+        afterChar === '月' ||
+        afterChar === '日' ||
+        afterChar === '号' ||
+        afterChar === '番'
+      ) {
+        continue;
+      }
+
+      const value = Number(rawDigits);
+      if (!Number.isFinite(value) || value < 100 || value > 9999999) {
+        continue;
+      }
+
+      let score = 1;
+      let label = '候補金額';
+      if (hasCurrency) score += 3;
+      if (hasComma) score += 2;
+
+      const localContext = `${nearBefore} ${match[0]}`;
+      let isHighOnThis = false;
+      if (highKw.test(localContext)) {
+        score += 10;
+        label = '請求合計';
+        isHighOnThis = true;
+        hasExplicitTotal = true;
+      } else if (highKw.test(line)) {
+        score += 9;
+        label = '請求合計';
+        isHighOnThis = true;
+        hasExplicitTotal = true;
+      } else if (highKw.test(prevLine)) {
+        score += 7;
+        label = '請求合計';
+        isHighOnThis = true;
+        hasExplicitTotal = true;
+      } else if (medKw.test(line)) {
+        score += 5;
+        label = kind === 'water' ? '水道料金' : kind === 'gas' ? 'ガス料金' : '電気料金';
+      } else if (medKw.test(prevLine)) {
+        score += 3;
+        label = kind === 'water' ? '水道料金' : kind === 'gas' ? 'ガス料金' : '電気料金';
+      }
+
+      if (!isHighOnThis && penaltyKw.test(localContext)) {
+        score -= 8;
+      } else if (!isHighOnThis && penaltyKw.test(line)) {
+        score -= 6;
+      }
+
+      if (score <= 0) continue;
+
+      const existing = scored.get(value);
+      if (!existing || existing.score < score) {
+        scored.set(value, { amount: value, label, score });
+      }
+    }
+  }
+
+  // Water slip fallback: if no explicit total line exists, sum 水道料金 + 下水道使用料
+  if (kind === 'water' && !hasExplicitTotal) {
+    let waterOnlyAmt: number | null = null;
+    let sewerAmt: number | null = null;
+    for (const rawLine of lines) {
+      if (/水道料金/.test(rawLine) && !/上下水道|下水道/.test(rawLine)) {
+        const a = extractLinePositiveAmount(rawLine);
+        if (a !== null) waterOnlyAmt = a;
+      } else if (/下水道(?:使用)?料/.test(rawLine)) {
+        const a = extractLinePositiveAmount(rawLine);
+        if (a !== null) sewerAmt = a;
+      }
+    }
+    if (waterOnlyAmt !== null && sewerAmt !== null) {
+      const sumAmt = waterOnlyAmt + sewerAmt;
+      const existing = scored.get(sumAmt);
+      if (!existing || existing.score < 15) {
+        scored.set(sumAmt, {
+          amount: sumAmt,
+          label: '水道+下水道 合計',
+          score: 15,
+        });
+      }
+    }
+  }
+
+  const candidates = Array.from(scored.values())
+    .sort((a, b) => b.score - a.score || b.amount - a.amount)
+    .slice(0, 6);
+
+  const top = candidates[0] ?? null;
+
+  // Check payment method / linked account only on payment method lines
+  let accountId: string | undefined;
+  const paymentLines = lines.filter((l) =>
+    /振替口座|引落口座|支払口座|お支払方法|支払方法|決済方法/.test(l),
+  );
+  for (const pLine of paymentLines) {
+    if (/振込票|払込票|コンビニ|納入通知書/.test(pLine)) {
+      accountId = undefined;
+      break;
+    }
+    const matched = matchAccountFromLine(pLine, accounts, activeOwner);
+    if (matched) {
+      accountId = matched.id;
+      break;
+    }
+  }
+
+  const kindTitle =
+    kind === 'electricity' ? '電気（東北電力）' : kind === 'gas' ? 'ガス' : '水道（2ヶ月ごと）';
+  const monthLabel = `${Number(billingMonth.split('-')[1])}月分`;
+  const usageLabel = usageValue !== undefined ? ` (${usageValue}${usageUnit})` : '';
+
+  const item: BatchDetectedItem = {
+    recordType: 'utility_bill',
+    accountId,
+    utilityKind: kind,
+    providerName,
+    coveredMonths,
+    usageValue,
+    usageUnit,
+    label: `${providerName} ${monthLabel}${coveredMonths === 2 ? '・2ヶ月分' : ''}`,
+    amount: top ? top.amount : 0,
+    dueDate,
+    billingMonth,
+    confidence: top && top.score >= 8 ? 'high' : top ? 'medium' : 'low',
+    note: `${kindTitle}${usageLabel} スクショより読取`,
+  };
+
+  return {
+    item,
+    candidates,
+    providerLabel: providerName,
+  };
+}
+
 export function parseOcrTextToBankData(
   rawText: string,
   accounts: Account[],
@@ -609,35 +1074,72 @@ export function parseOcrTextToBankData(
 ): ScreenshotAnalysisResult {
   const normalized = normalizeJapaneseNumberText(rawText);
 
-  // 1. Check if the screenshot is a billing email (SMBC 口座引き落としお知らせ, Vpass, dカード GOLD)
+  // 1. Check if the screenshot is a billing email (SMBC 口座引き落としお知らせ, Vpass, dカード GOLD, 東北電力)
   const looksLikeBillingEmail =
     /口座引き落としの事前お知らせ|口座引落予定日|SMBC_service@dn\.smbc\.co\.jp/i.test(normalized) ||
     /◆明細/.test(normalized) ||
-    (/引落金額\s*:/.test(normalized) && /内容\s*:/.test(normalized));
+    (/引落金額\s*:/.test(normalized) && /内容\s*:/.test(normalized)) ||
+    (/東北電力|よりそう\s*e\s*ねっと|tohoku-epco/i.test(normalized) &&
+      /電気料金|ご請求|お支払|ご使用量/.test(normalized));
 
   if (looksLikeBillingEmail) {
     const emailParsed = parseBillingEmailText(normalized, accounts, referenceDate);
     if (emailParsed.matched && emailParsed.items.length > 0) {
       const first = emailParsed.items[0];
       const matchedAcc = accounts.find((a) => a.id === first.accountId);
+      const isUtility = first.recordType === 'utility_bill';
       return {
         engine: 'ocr',
-        recordType: first.recordType === 'bank_balance' ? 'bank_balance' : 'card_bill',
-        detectedPreset: matchedAcc?.presetKey ?? 'olive_card',
+        recordType: isUtility
+          ? 'utility_bill'
+          : first.recordType === 'bank_balance'
+            ? 'bank_balance'
+            : 'card_bill',
+        detectedPreset: matchedAcc?.presetKey ?? (isUtility ? 'other' : 'olive_card'),
         suggestedAccountId:
-          first.accountId ?? matchAccountIdFromPreset('olive_card', accounts, activeOwner),
+          first.accountId ??
+          (isUtility ? '' : matchAccountIdFromPreset('olive_card', accounts, activeOwner)),
         amount: first.amount,
         candidates: emailParsed.items.map((item) => ({
           amount: item.amount,
           label: item.label,
           score: 12,
         })),
-        batchItems: emailParsed.items.length >= 2 ? emailParsed.items : undefined,
+        batchItems:
+          emailParsed.items.length >= 2 || isUtility ? emailParsed.items : undefined,
         dueDate: emailParsed.dueDate ?? first.dueDate,
         billingMonth: first.billingMonth,
         confidence: 'high',
         rawText,
         summary: emailParsed.summary,
+      };
+    }
+  }
+
+  // 1.5 Check utility inspection / postal slips (電気・ガス・水道) BEFORE bank list/single bank detection
+  // Postal slips often list `振替口座：第四北越銀行`, so check utility keywords first unless Moneytree/SBI list.
+  if (!/moneytree|口座一覧|保有資産一覧|全資産/i.test(normalized)) {
+    const utility = parseUtilitySlipOcrText(normalized, accounts, activeOwner, referenceDate);
+    if (utility) {
+      const matchedAcc = utility.item.accountId
+        ? accounts.find((a) => a.id === utility.item.accountId)
+        : undefined;
+      const topAmt = utility.candidates[0]?.amount ?? null;
+      return {
+        engine: 'ocr',
+        recordType: 'utility_bill',
+        detectedPreset: matchedAcc?.presetKey ?? 'other',
+        suggestedAccountId: utility.item.accountId ?? '',
+        amount: topAmt,
+        candidates: utility.candidates,
+        batchItems: [utility.item],
+        dueDate: utility.item.dueDate,
+        billingMonth: utility.item.billingMonth,
+        confidence: utility.item.confidence,
+        rawText,
+        summary: topAmt
+          ? `${utility.item.label} / ¥${topAmt.toLocaleString('ja-JP')} を検出`
+          : `${utility.item.label}（金額を手入力してください）`,
       };
     }
   }

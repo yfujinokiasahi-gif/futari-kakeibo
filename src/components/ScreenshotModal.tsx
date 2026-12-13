@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { BatchScreenshotInputItem } from '../hooks/useHouseholdStore';
 import { parseBillingEmailText } from '../lib/emailParser';
+import { getCurrentMonth, UTILITY_META } from '../lib/finance';
 import { parseOcrTextToBankData } from '../lib/ocrParser';
 import {
   analyzeScreenshot,
@@ -26,6 +27,7 @@ import {
   InvestmentAsset,
   MemberRole,
   ScreenshotAnalysisResult,
+  UtilityKind,
 } from '../types/kakeibo';
 
 const NEW_INVESTMENT_VALUE = '__new__';
@@ -38,10 +40,17 @@ interface ScreenshotQueueItem {
   progressPct: number;
   progressText: string;
   analysis: ScreenshotAnalysisResult | null;
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
   accountId: string;
   investmentId: string;
   newInvestmentName: string;
+  utilityKind: UtilityKind;
+  providerName: string;
+  billingMonth: string;
+  coveredMonths: 1 | 2;
+  usageStr: string;
+  usageUnit: 'kWh' | 'm3';
+  utilityStatus: 'scheduled' | 'paid';
   amountStr: string;
   dueDate: string;
   noteOverride?: string;
@@ -49,6 +58,13 @@ interface ScreenshotQueueItem {
 
 interface EmailDraftRow {
   id: string;
+  recordType: 'card_bill' | 'utility_bill';
+  utilityKind?: UtilityKind;
+  providerName?: string;
+  billingMonth?: string;
+  coveredMonths?: 1 | 2;
+  usageValue?: number;
+  usageUnit?: 'kWh' | 'm3';
   accountId: string;
   label: string;
   amountStr: string;
@@ -118,6 +134,24 @@ const SAMPLE_BUTTONS: Array<{ id: SamplePresetId; label: string; hintText: strin
     hintText:
       'SBI証券 保有資産一覧\nトヨタ自動車(7203) 310,000円\nNTT(9432) 242,000円\n三菱UFJ(8306) 385,000円\nNISA 1,180,000円\nSBI iDeCo 670,000円',
   },
+  {
+    id: 'tohoku_electric',
+    label: '東北電力（電気 ¥11,800）',
+    hintText:
+      '東北電力 よりそうeねっと\n2026年12月分 電気料金のお知らせ\nご請求予定金額 11,800円\n使用電力量 320 kWh\n引落予定日：2026年12月26日',
+  },
+  {
+    id: 'gas_slip',
+    label: 'ガス検針票・郵便（¥6,400）',
+    hintText:
+      'ガスご使用量・料金のお知らせ（郵便）\n2026年12月分 都市ガス\n今回ご請求額 6,400円\nガスご使用量 38 m3\n納期限：2026年12月27日',
+  },
+  {
+    id: 'water_slip',
+    label: '水道検針票・2ヶ月分（¥7,800）',
+    hintText:
+      '上下水道使用量・料金のお知らせ\n11月〜12月分（2ヶ月分）\n今回ご請求予定額 7,800円\nご使用水量 36 m3\n納期限：2026年12月28日',
+  },
 ];
 
 const SYNTHETIC_SMBC_EMAIL = `件名: 【三井住友銀行】口座引き落としの事前お知らせ
@@ -131,6 +165,13 @@ const SYNTHETIC_DCARD_EMAIL = `件名: dカード GOLD お支払い金額確定�
 お支払い予定日： 2026年12月10日
 ご請求予定金額： 78,200円
 ご利用ポイント： 1,250 pt`;
+
+const SYNTHETIC_TOHOKU_EMAIL = `件名: 【東北電力】電気料金のお知らせ（よりそうeねっと）
+2026年12月分
+使用電力量： 320 kWh
+ご請求金額： 11,800円
+口座引落予定日： 2026年12月26日
+振替口座： 三井住友銀行`;
 
 function defaultDueDateForAccount(account: Account | undefined): string {
   const day = account?.paymentDay ?? 10;
@@ -215,6 +256,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
       const initialAccount =
         activeAccounts.find((a) => a.id === preselectedAccountId) ?? activeAccounts[0];
 
+      const currentMonth = getCurrentMonth();
       const placeholder: ScreenshotQueueItem = {
         id,
         fileName: file.name,
@@ -227,6 +269,13 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         accountId: initialAccount?.id ?? '',
         investmentId: activeInvestments[0]?.id ?? NEW_INVESTMENT_VALUE,
         newInvestmentName: 'SBI証券（証券合計）',
+        utilityKind: 'electricity',
+        providerName: '東北電力',
+        billingMonth: currentMonth,
+        coveredMonths: 1,
+        usageStr: '',
+        usageUnit: 'kWh',
+        utilityStatus: 'scheduled',
         amountStr: '',
         dueDate: defaultDueDateForAccount(initialAccount),
       };
@@ -275,15 +324,19 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
       if (finalResult.batchItems && finalResult.batchItems.length >= 2) {
         const expandedRows: ScreenshotQueueItem[] = finalResult.batchItems.map((b, idx) => {
           const itemAccId =
-            b.recordType === 'investment_value'
-              ? initialAccount?.id || activeAccounts[0]?.id || ''
-              : b.accountId ||
-                pickMatchingAccountId(
-                  b.recordType,
-                  initialAccount?.id || activeAccounts[0]?.id || '',
-                  accounts,
-                );
+            b.recordType === 'utility_bill'
+              ? b.accountId ?? ''
+              : b.recordType === 'investment_value'
+                ? initialAccount?.id || activeAccounts[0]?.id || ''
+                : b.accountId ||
+                  pickMatchingAccountId(
+                    b.recordType,
+                    initialAccount?.id || activeAccounts[0]?.id || '',
+                    accounts,
+                  );
           const itemAcc = accounts.find((a) => a.id === itemAccId);
+          const uKind = b.utilityKind ?? 'electricity';
+          const uMeta = UTILITY_META[uKind];
           return {
             id: `${id}-${idx}`,
             fileName: `${file.name} — ${b.label || `#${idx + 1}`}`,
@@ -304,8 +357,19 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               b.label && !/^Moneytree\s*証券合計$/.test(b.label)
                 ? b.label
                 : 'SBI証券（証券合計）',
-            amountStr: String(b.amount),
-            dueDate: b.dueDate || defaultDueDateForAccount(itemAcc),
+            utilityKind: uKind,
+            providerName: b.providerName || uMeta.defaultProvider,
+            billingMonth:
+              b.billingMonth || finalResult.billingMonth || b.dueDate?.slice(0, 7) || currentMonth,
+            coveredMonths: b.coveredMonths ?? (uKind === 'water' ? 2 : 1),
+            usageStr: b.usageValue !== undefined ? String(b.usageValue) : '',
+            usageUnit: b.usageUnit ?? uMeta.usageUnit,
+            utilityStatus: 'scheduled',
+            amountStr: b.amount > 0 ? String(b.amount) : '',
+            dueDate:
+              b.recordType === 'utility_bill'
+                ? b.dueDate ?? finalResult.dueDate ?? ''
+                : b.dueDate || defaultDueDateForAccount(itemAcc),
             noteOverride: b.note,
           };
         });
@@ -344,10 +408,53 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         continue;
       }
 
+      if (
+        finalResult.batchItems?.length === 1 &&
+        finalResult.batchItems[0].recordType === 'utility_bill'
+      ) {
+        const singleUtil = finalResult.batchItems[0];
+        const uKind = singleUtil.utilityKind ?? 'electricity';
+        const uMeta = UTILITY_META[uKind];
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === id
+              ? {
+                  ...q,
+                  previewUrl: resolvedPreview,
+                  status: 'ready',
+                  progressPct: 100,
+                  progressText: '解析完了',
+                  analysis: finalResult,
+                  recordType: 'utility_bill',
+                  accountId: singleUtil.accountId ?? '',
+                  utilityKind: uKind,
+                  providerName: singleUtil.providerName || uMeta.defaultProvider,
+                  billingMonth:
+                    singleUtil.billingMonth ||
+                    finalResult.billingMonth ||
+                    singleUtil.dueDate?.slice(0, 7) ||
+                    currentMonth,
+                  coveredMonths: singleUtil.coveredMonths ?? (uKind === 'water' ? 2 : 1),
+                  usageStr:
+                    singleUtil.usageValue !== undefined ? String(singleUtil.usageValue) : '',
+                  usageUnit: singleUtil.usageUnit ?? uMeta.usageUnit,
+                  utilityStatus: 'scheduled',
+                  amountStr: singleUtil.amount > 0 ? String(singleUtil.amount) : '',
+                  dueDate: singleUtil.dueDate ?? finalResult.dueDate ?? '',
+                  noteOverride: singleUtil.note,
+                }
+              : q,
+          ),
+        );
+        continue;
+      }
+
       const resolvedAccountId =
-        preselectedAccountId && finalResult.detectedPreset === 'other'
-          ? preselectedAccountId
-          : finalResult.suggestedAccountId || initialAccount?.id || '';
+        finalResult.recordType === 'utility_bill'
+          ? finalResult.suggestedAccountId || ''
+          : preselectedAccountId && finalResult.detectedPreset === 'other'
+            ? preselectedAccountId
+            : finalResult.suggestedAccountId || initialAccount?.id || '';
       const resolvedAccount = accounts.find((a) => a.id === resolvedAccountId);
 
       setQueue((prev) =>
@@ -364,7 +471,10 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                 accountId: resolvedAccountId,
                 amountStr: finalResult.amount !== null ? String(finalResult.amount) : '',
                 dueDate:
-                  finalResult.dueDate || defaultDueDateForAccount(resolvedAccount),
+                  finalResult.dueDate ||
+                  (finalResult.recordType === 'utility_bill'
+                    ? ''
+                    : defaultDueDateForAccount(resolvedAccount)),
               }
             : q,
         ),
@@ -388,28 +498,40 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
       const hasCard = sameImageRows.some((q) => q.recordType === 'card_bill');
       const hasInv = sameImageRows.some((q) => q.recordType === 'investment_value');
 
-      let nextRecordType: ScreenshotQueueItem['recordType'] = 'bank_balance';
+      let nextRecordType: ScreenshotQueueItem['recordType'] =
+        sourceItem.recordType === 'utility_bill' ? 'utility_bill' : 'bank_balance';
       let nextAccountId =
-        activeAccounts.find((a) => a.type === 'bank' && !usedAccountIds.has(a.id))?.id ??
-        activeAccounts.find((a) => a.type === 'bank')?.id ??
-        sourceItem.accountId;
+        sourceItem.recordType === 'utility_bill'
+          ? ''
+          : activeAccounts.find((a) => a.type === 'bank' && !usedAccountIds.has(a.id))?.id ??
+            activeAccounts.find((a) => a.type === 'bank')?.id ??
+            sourceItem.accountId;
 
-      if (!hasCard && cardAccounts.length > 0 && sameImageRows.length === 1) {
-        nextRecordType = 'card_bill';
-        nextAccountId = cardAccounts[0].id;
-      } else if (!hasInv && sameImageRows.length >= 2) {
-        nextRecordType = 'investment_value';
-      } else if (
-        !activeAccounts.some((a) => a.type === 'bank' && !usedAccountIds.has(a.id)) &&
-        !hasCard &&
-        cardAccounts.length > 0
-      ) {
-        nextRecordType = 'card_bill';
-        nextAccountId = cardAccounts[0].id;
+      if (sourceItem.recordType !== 'utility_bill') {
+        if (!hasCard && cardAccounts.length > 0 && sameImageRows.length === 1) {
+          nextRecordType = 'card_bill';
+          nextAccountId = cardAccounts[0].id;
+        } else if (!hasInv && sameImageRows.length >= 2) {
+          nextRecordType = 'investment_value';
+        } else if (
+          !activeAccounts.some((a) => a.type === 'bank' && !usedAccountIds.has(a.id)) &&
+          !hasCard &&
+          cardAccounts.length > 0
+        ) {
+          nextRecordType = 'card_bill';
+          nextAccountId = cardAccounts[0].id;
+        }
       }
 
       const nextAcc = accounts.find((a) => a.id === nextAccountId);
       const baseName = sourceItem.fileName.split(' — ')[0];
+      const nextUtilKind: UtilityKind =
+        sourceItem.utilityKind === 'electricity'
+          ? 'gas'
+          : sourceItem.utilityKind === 'gas'
+            ? 'water'
+            : 'electricity';
+      const nextUtilMeta = UTILITY_META[nextUtilKind];
       const newRow: ScreenshotQueueItem = {
         id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         fileName: `${baseName} — 追加項目 #${sameImageRows.length + 1}`,
@@ -421,15 +543,23 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
           ? {
               ...sourceItem.analysis,
               amount: null,
-              summary: '同じスクショから追加（金額・口座を選択してください）',
+              summary: '同じスクショから追加（金額・種別を選択してください）',
             }
           : null,
         recordType: nextRecordType,
         accountId: nextAccountId,
         investmentId: activeInvestments[0]?.id ?? NEW_INVESTMENT_VALUE,
         newInvestmentName: 'SBI証券（証券合計）',
+        utilityKind: nextUtilKind,
+        providerName: nextUtilMeta.defaultProvider,
+        billingMonth: sourceItem.billingMonth || getCurrentMonth(),
+        coveredMonths: nextUtilKind === 'water' ? 2 : 1,
+        usageStr: '',
+        usageUnit: nextUtilMeta.usageUnit,
+        utilityStatus: 'scheduled',
         amountStr: '',
-        dueDate: defaultDueDateForAccount(nextAcc),
+        dueDate:
+          nextRecordType === 'utility_bill' ? '' : defaultDueDateForAccount(nextAcc),
       };
 
       const idx = prev.findIndex((q) => q.id === sourceItem.id);
@@ -461,6 +591,29 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
     }
     const source: InputSource =
       item.analysis?.engine === 'gemini' ? 'screenshot_ai' : 'screenshot_ocr';
+
+    if (item.recordType === 'utility_bill') {
+      const usageNum = item.usageStr.trim() ? Number(item.usageStr) : undefined;
+      return {
+        recordType: 'utility_bill',
+        utilityKind: item.utilityKind,
+        providerName:
+          item.providerName.trim() || UTILITY_META[item.utilityKind].defaultProvider,
+        billingMonth: item.billingMonth || getCurrentMonth(),
+        coveredMonths: item.coveredMonths,
+        usageValue:
+          usageNum !== undefined && Number.isFinite(usageNum) && usageNum >= 0
+            ? usageNum
+            : undefined,
+        usageUnit: item.usageUnit,
+        dueDate: item.dueDate || undefined,
+        accountId: item.accountId || undefined,
+        utilityStatus: item.utilityStatus,
+        amount: cleanAmount,
+        source,
+        note: item.noteOverride ?? `${item.fileName} より反映`,
+      };
+    }
 
     if (item.recordType === 'investment_value') {
       if (!item.investmentId) return null;
@@ -524,13 +677,34 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
     const parsed = parseBillingEmailText(targetText, accounts);
     setEmailProviderLabel(parsed.providerLabel);
     setEmailSummary(parsed.summary);
+    const currentMonth = getCurrentMonth();
     setEmailRows(
       parsed.items.map((item, idx) => {
+        if (item.recordType === 'utility_bill') {
+          const uKind = item.utilityKind ?? 'electricity';
+          return {
+            id: `email-${Date.now().toString(36)}-${idx}`,
+            recordType: 'utility_bill',
+            utilityKind: uKind,
+            providerName: item.providerName ?? UTILITY_META[uKind].defaultProvider,
+            billingMonth:
+              item.billingMonth || item.dueDate?.slice(0, 7) || parsed.dueDate?.slice(0, 7) || currentMonth,
+            coveredMonths: item.coveredMonths ?? (uKind === 'water' ? 2 : 1),
+            usageValue: item.usageValue,
+            usageUnit: item.usageUnit ?? UTILITY_META[uKind].usageUnit,
+            accountId: item.accountId ?? '',
+            label: item.label,
+            amountStr: String(item.amount),
+            dueDate: item.dueDate || parsed.dueDate || '',
+            note: item.note ?? 'メールより取込',
+          };
+        }
         const fallbackCardId = cardAccounts[0]?.id ?? activeAccounts[0]?.id ?? '';
         const accId = item.accountId || fallbackCardId;
         const acc = accounts.find((a) => a.id === accId);
         return {
           id: `email-${Date.now().toString(36)}-${idx}`,
+          recordType: 'card_bill',
           accountId: accId,
           label: item.label,
           amountStr: String(item.amount),
@@ -544,7 +718,27 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
   const validEmailPayloads: BatchScreenshotInputItem[] = emailRows
     .map((row): BatchScreenshotInputItem | null => {
       const amt = Number(row.amountStr.replace(/[^0-9]/g, ''));
-      if (!row.accountId || !Number.isFinite(amt) || amt <= 0) return null;
+      if (!Number.isFinite(amt) || amt <= 0) return null;
+      if (row.recordType === 'utility_bill') {
+        const uKind = row.utilityKind ?? 'electricity';
+        return {
+          recordType: 'utility_bill',
+          utilityKind: uKind,
+          providerName: row.providerName ?? UTILITY_META[uKind].defaultProvider,
+          billingMonth:
+            row.billingMonth || row.dueDate.slice(0, 7) || getCurrentMonth(),
+          coveredMonths: row.coveredMonths ?? (uKind === 'water' ? 2 : 1),
+          usageValue: row.usageValue,
+          usageUnit: row.usageUnit ?? UTILITY_META[uKind].usageUnit,
+          accountId: row.accountId || undefined,
+          dueDate: row.dueDate || undefined,
+          utilityStatus: 'scheduled',
+          amount: amt,
+          source: 'email',
+          note: row.note,
+        };
+      }
+      if (!row.accountId) return null;
       return {
         recordType: 'card_bill',
         accountId: row.accountId,
@@ -581,12 +775,12 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               <h2 className="card-title" style={{ fontSize: 16 }}>
                 {activeTab === 'email'
                   ? '請求メール本文から自動取込'
-                  : 'スクショから残高・投資・請求額を入力'}
+                  : 'スクショから残高・投資・光熱費・請求額を入力'}
               </h2>
               <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
                 {activeTab === 'email'
-                  ? '三井住友銀行・Vpass・dカードのメールを貼り付けて引き落とし予定を抽出します'
-                  : '銀行・クレカ・Moneytree・SBI証券のスクショから金額を自動判定します'}
+                  ? '三井住友銀行・Vpass・dカード・東北電力のメールを貼り付けて自動抽出します'
+                  : '銀行・クレカ・Moneytree・SBI証券・電気/ガス/水道の検針票に対応しています'}
               </div>
             </div>
           </div>
@@ -684,6 +878,18 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                     >
                       dカード GOLD 請求メール例（¥78,200）
                     </button>
+                    <button
+                      id="email-sample-tohoku"
+                      type="button"
+                      className="amount-chip"
+                      onClick={() => {
+                        setEmailText(SYNTHETIC_TOHOKU_EMAIL);
+                        setEmailRows([]);
+                        setEmailSummary('');
+                      }}
+                    >
+                      東北電力 電気料金メール例（¥11,800）
+                    </button>
                   </div>
                 )}
               </div>
@@ -697,7 +903,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                   className="input"
                   rows={6}
                   style={{ width: '100%', fontFamily: 'inherit', resize: 'vertical' }}
-                  placeholder="三井住友銀行の「口座引き落としの事前お知らせ」、Vpass、dカード GOLD のメール本文を貼り付けてください"
+                  placeholder="三井住友銀行・Vpass・dカード GOLD・東北電力（よりそうeねっと）のメール本文を貼り付けてください"
                   value={emailText}
                   onChange={(e) => setEmailText(e.target.value)}
                 />
@@ -731,7 +937,17 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                       style={{ display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <span className="pill pill-safe">メール解析結果</span>
+                        <span className="pill pill-safe">
+                          {row.recordType === 'utility_bill'
+                            ? `光熱費メール解析（${
+                                row.utilityKind === 'electricity'
+                                  ? '電気'
+                                  : row.utilityKind === 'water'
+                                    ? '水道'
+                                    : 'ガス'
+                              }）`
+                            : 'メール解析結果'}
+                        </span>
                         <button
                           type="button"
                           className="btn btn-xs btn-danger-soft"
@@ -744,62 +960,138 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                         </button>
                       </div>
 
-                      <div className="form-grid form-grid-3">
-                        <div className="field">
-                          <label className="field-label">対象カード・口座</label>
-                          <select
-                            className="select"
-                            value={row.accountId}
-                            onChange={(e) =>
-                              setEmailRows((prev) =>
-                                prev.map((r) =>
-                                  r.id === row.id ? { ...r, accountId: e.target.value } : r,
-                                ),
-                              )
-                            }
-                          >
-                            {activeAccounts.map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                      {row.recordType === 'utility_bill' ? (
+                        <div className="form-grid form-grid-2">
+                          <div className="field">
+                            <label className="field-label">支払方法・口座</label>
+                            <select
+                              className="select"
+                              value={row.accountId}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, accountId: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            >
+                              <option value="">振込票・コンビニ・指定なし</option>
+                              {activeAccounts.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
 
-                        <div className="field">
-                          <label className="field-label">引落金額（円）</label>
-                          <input
-                            type="number"
-                            inputMode="numeric"
-                            min={0}
-                            className="input tabular-nums"
-                            value={row.amountStr}
-                            onChange={(e) =>
-                              setEmailRows((prev) =>
-                                prev.map((r) =>
-                                  r.id === row.id ? { ...r, amountStr: e.target.value } : r,
-                                ),
-                              )
-                            }
-                          />
-                        </div>
+                          <div className="field">
+                            <label className="field-label">請求金額（円）</label>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={0}
+                              className="input tabular-nums"
+                              value={row.amountStr}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, amountStr: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
 
-                        <div className="field">
-                          <label className="field-label">引き落とし予定日</label>
-                          <input
-                            type="date"
-                            className="input"
-                            value={row.dueDate}
-                            onChange={(e) =>
-                              setEmailRows((prev) =>
-                                prev.map((r) =>
-                                  r.id === row.id ? { ...r, dueDate: e.target.value } : r,
-                                ),
-                              )
-                            }
-                          />
+                          <div className="field">
+                            <label className="field-label">対象月</label>
+                            <input
+                              type="month"
+                              className="input"
+                              value={row.billingMonth ?? ''}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, billingMonth: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
+
+                          <div className="field">
+                            <label className="field-label">引落予定日・納期限</label>
+                            <input
+                              type="date"
+                              className="input"
+                              value={row.dueDate}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, dueDate: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div className="form-grid form-grid-3">
+                          <div className="field">
+                            <label className="field-label">対象カード・口座</label>
+                            <select
+                              className="select"
+                              value={row.accountId}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, accountId: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            >
+                              {activeAccounts.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="field">
+                            <label className="field-label">引落金額（円）</label>
+                            <input
+                              type="number"
+                              inputMode="numeric"
+                              min={0}
+                              className="input tabular-nums"
+                              value={row.amountStr}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, amountStr: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
+
+                          <div className="field">
+                            <label className="field-label">引き落とし予定日</label>
+                            <input
+                              type="date"
+                              className="input"
+                              value={row.dueDate}
+                              onChange={(e) =>
+                                setEmailRows((prev) =>
+                                  prev.map((r) =>
+                                    r.id === row.id ? { ...r, dueDate: e.target.value } : r,
+                                  ),
+                                )
+                              }
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -860,10 +1152,10 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
           >
             <Upload size={24} color="var(--ink-primary)" />
             <div style={{ fontWeight: 700, fontSize: 14 }}>
-              スマホの写真・スクショを選択（複数枚まとめてOK）
+              郵便の検針票（カメラ撮影）・スクショを選択（複数枚まとめてOK）
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-              画像ファイルは端末内で圧縮され、残高・金額だけを家計簿に保存します
+              銀行・クレカ・Moneytree・電気・ガス・水道の検針票を読み取れます
             </div>
             <input
               ref={fileInputRef}
@@ -885,7 +1177,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               onClick={() => fileInputRef.current?.click()}
             >
               <ImagePlus size={16} />
-              写真ライブラリ / ファイルを選ぶ
+              写真を撮る / スクショを選ぶ
             </button>
           </div>
 
@@ -1082,137 +1374,315 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                             >
                               証券・投資として記録
                             </button>
+                            <button
+                              type="button"
+                              className={`filter-tab ${
+                                item.recordType === 'utility_bill' ? 'active' : ''
+                              }`}
+                              onClick={() => {
+                                const meta = UTILITY_META[item.utilityKind];
+                                updateItem(item.id, {
+                                  recordType: 'utility_bill',
+                                  providerName: item.providerName || meta.defaultProvider,
+                                  coveredMonths:
+                                    item.utilityKind === 'water' ? 2 : item.coveredMonths,
+                                  usageUnit: meta.usageUnit,
+                                  accountId:
+                                    item.analysis?.recordType === 'utility_bill'
+                                      ? item.accountId
+                                      : '',
+                                  dueDate: item.analysis?.dueDate ?? '',
+                                });
+                              }}
+                            >
+                              光熱費（電気・ガス・水道）
+                            </button>
                           </div>
 
-                          <div className="form-grid form-grid-2">
-                            {item.recordType === 'investment_value' ? (
+                          {item.recordType === 'utility_bill' ? (
+                            <div className="form-grid form-grid-2">
                               <div className="field">
-                                <label className="field-label">対象の証券・積立資産</label>
+                                <label className="field-label">光熱費の種別</label>
                                 <select
                                   className="select"
-                                  value={item.investmentId}
-                                  onChange={(e) =>
-                                    updateItem(item.id, { investmentId: e.target.value })
-                                  }
-                                >
-                                  {activeInvestments.map((inv) => (
-                                    <option key={inv.id} value={inv.id}>
-                                      {inv.name}（
-                                      {inv.category === 'stock'
-                                        ? '個別株'
-                                        : inv.category === 'nisa'
-                                          ? 'NISA'
-                                          : 'iDeCo'}
-                                      ）
-                                    </option>
-                                  ))}
-                                  <option value={NEW_INVESTMENT_VALUE}>
-                                    ＋ 新規作成して登録（{item.newInvestmentName || 'SBI証券（証券合計）'}）
-                                  </option>
-                                </select>
-                                {item.investmentId === NEW_INVESTMENT_VALUE && (
-                                  <input
-                                    type="text"
-                                    className="input"
-                                    style={{ marginTop: 6 }}
-                                    placeholder="資産名（例: SBI証券（証券合計））"
-                                    value={item.newInvestmentName}
-                                    onChange={(e) =>
-                                      updateItem(item.id, { newInvestmentName: e.target.value })
-                                    }
-                                  />
-                                )}
-                              </div>
-                            ) : (
-                              <div className="field">
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'space-between',
-                                  }}
-                                >
-                                  <label className="field-label">対象口座・カード</label>
-                                  {isDaishi && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-xs btn-secondary"
-                                      onClick={() => toggleDaishiOwner(item)}
-                                    >
-                                      {coupleNames.husband} ⇄ {coupleNames.wife} 切替
-                                    </button>
-                                  )}
-                                </div>
-                                <select
-                                  className="select"
-                                  value={item.accountId}
+                                  value={item.utilityKind}
                                   onChange={(e) => {
-                                    const nextAcc = accounts.find((a) => a.id === e.target.value);
+                                    const nextKind = e.target.value as UtilityKind;
+                                    const prevDefault =
+                                      UTILITY_META[item.utilityKind].defaultProvider;
+                                    const nextMeta = UTILITY_META[nextKind];
+                                    const nextProvider =
+                                      !item.providerName || item.providerName === prevDefault
+                                        ? nextMeta.defaultProvider
+                                        : item.providerName;
                                     updateItem(item.id, {
-                                      accountId: e.target.value,
-                                      recordType:
-                                        nextAcc?.type === 'credit_card'
-                                          ? 'card_bill'
-                                          : 'bank_balance',
-                                      dueDate: defaultDueDateForAccount(nextAcc),
+                                      utilityKind: nextKind,
+                                      providerName: nextProvider,
+                                      coveredMonths: nextMeta.defaultCoveredMonths,
+                                      usageUnit: nextMeta.usageUnit,
                                     });
                                   }}
                                 >
-                                  {(() => {
-                                    const desiredType =
-                                      item.recordType === 'card_bill' ? 'credit_card' : 'bank';
-                                    const matching = activeAccounts.filter((a) => a.type === desiredType);
-                                    const options = matching.length > 0 ? matching : activeAccounts;
-                                    return options.map((a) => (
-                                      <option key={a.id} value={a.id}>
-                                        {a.name}（
-                                        {a.owner === 'husband'
-                                          ? coupleNames.husband
-                                          : a.owner === 'wife'
-                                            ? coupleNames.wife
-                                            : '共通'}
-                                        ）
-                                      </option>
-                                    ));
-                                  })()}
+                                  <option value="electricity">電気（東北電力）</option>
+                                  <option value="gas">ガス（郵便・検針票）</option>
+                                  <option value="water">水道（2ヶ月ごと）</option>
                                 </select>
                               </div>
-                            )}
 
-                            <div className="field">
-                              <label className="field-label">
-                                {item.recordType === 'investment_value'
-                                  ? '現在評価額（円）'
-                                  : item.recordType === 'bank_balance'
-                                    ? '読み取り残高（円）'
-                                    : '請求予定金額（円）'}
-                              </label>
-                              <input
-                                type="number"
-                                inputMode="numeric"
-                                min={0}
-                                className="input input-lg-amount tabular-nums"
-                                placeholder="金額を確認・入力"
-                                value={item.amountStr}
-                                onChange={(e) =>
-                                  updateItem(item.id, { amountStr: e.target.value })
-                                }
-                              />
-                            </div>
-                          </div>
+                              <div className="field">
+                                <label className="field-label">会社・名称</label>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  placeholder="例: 東北電力・水道局"
+                                  value={item.providerName}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { providerName: e.target.value })
+                                  }
+                                />
+                              </div>
 
-                          {item.recordType === 'card_bill' && (
-                            <div className="field" style={{ maxWidth: 220 }}>
-                              <label className="field-label">引き落とし予定日</label>
-                              <input
-                                type="date"
-                                className="input"
-                                value={item.dueDate}
-                                onChange={(e) =>
-                                  updateItem(item.id, { dueDate: e.target.value })
-                                }
-                              />
+                              <div className="field">
+                                <label className="field-label">請求金額（円）</label>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  className="input input-lg-amount tabular-nums"
+                                  placeholder="金額を確認・入力"
+                                  value={item.amountStr}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { amountStr: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">対象月</label>
+                                <input
+                                  type="month"
+                                  className="input"
+                                  value={item.billingMonth}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { billingMonth: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">請求期間</label>
+                                <select
+                                  className="select"
+                                  value={String(item.coveredMonths)}
+                                  onChange={(e) =>
+                                    updateItem(item.id, {
+                                      coveredMonths: Number(e.target.value) === 2 ? 2 : 1,
+                                    })
+                                  }
+                                >
+                                  <option value="1">1ヶ月分（毎月）</option>
+                                  <option value="2">2ヶ月分（水道など隔月・グラフは月割）</option>
+                                </select>
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">支払方法・口座</label>
+                                <select
+                                  className="select"
+                                  value={item.accountId}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { accountId: e.target.value })
+                                  }
+                                >
+                                  <option value="">振込票・コンビニ・現金</option>
+                                  {activeAccounts.map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      {a.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">引落日・納期限（任意）</label>
+                                <input
+                                  type="date"
+                                  className="input"
+                                  value={item.dueDate}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { dueDate: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">
+                                  使用量（{item.usageUnit}・任意）
+                                </label>
+                                <input
+                                  type="number"
+                                  inputMode="decimal"
+                                  step="0.1"
+                                  min={0}
+                                  className="input tabular-nums"
+                                  placeholder={`例: 320 ${item.usageUnit}`}
+                                  value={item.usageStr}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { usageStr: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">支払い状態</label>
+                                <select
+                                  className="select"
+                                  value={item.utilityStatus}
+                                  onChange={(e) =>
+                                    updateItem(item.id, {
+                                      utilityStatus:
+                                        e.target.value === 'paid' ? 'paid' : 'scheduled',
+                                    })
+                                  }
+                                >
+                                  <option value="scheduled">引き落とし・支払予定</option>
+                                  <option value="paid">支払済み</option>
+                                </select>
+                              </div>
                             </div>
+                          ) : (
+                            <>
+                              <div className="form-grid form-grid-2">
+                                {item.recordType === 'investment_value' ? (
+                                  <div className="field">
+                                    <label className="field-label">対象の証券・積立資産</label>
+                                    <select
+                                      className="select"
+                                      value={item.investmentId}
+                                      onChange={(e) =>
+                                        updateItem(item.id, { investmentId: e.target.value })
+                                      }
+                                    >
+                                      {activeInvestments.map((inv) => (
+                                        <option key={inv.id} value={inv.id}>
+                                          {inv.name}（
+                                          {inv.category === 'stock'
+                                            ? '個別株'
+                                            : inv.category === 'nisa'
+                                              ? 'NISA'
+                                              : 'iDeCo'}
+                                          ）
+                                        </option>
+                                      ))}
+                                      <option value={NEW_INVESTMENT_VALUE}>
+                                        ＋ 新規作成して登録（{item.newInvestmentName || 'SBI証券（証券合計）'}）
+                                      </option>
+                                    </select>
+                                    {item.investmentId === NEW_INVESTMENT_VALUE && (
+                                      <input
+                                        type="text"
+                                        className="input"
+                                        style={{ marginTop: 6 }}
+                                        placeholder="資産名（例: SBI証券（証券合計））"
+                                        value={item.newInvestmentName}
+                                        onChange={(e) =>
+                                          updateItem(item.id, { newInvestmentName: e.target.value })
+                                        }
+                                      />
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="field">
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                      }}
+                                    >
+                                      <label className="field-label">対象口座・カード</label>
+                                      {isDaishi && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-xs btn-secondary"
+                                          onClick={() => toggleDaishiOwner(item)}
+                                        >
+                                          {coupleNames.husband} ⇄ {coupleNames.wife} 切替
+                                        </button>
+                                      )}
+                                    </div>
+                                    <select
+                                      className="select"
+                                      value={item.accountId}
+                                      onChange={(e) => {
+                                        const nextAcc = accounts.find((a) => a.id === e.target.value);
+                                        updateItem(item.id, {
+                                          accountId: e.target.value,
+                                          recordType:
+                                            nextAcc?.type === 'credit_card'
+                                              ? 'card_bill'
+                                              : 'bank_balance',
+                                          dueDate: defaultDueDateForAccount(nextAcc),
+                                        });
+                                      }}
+                                    >
+                                      {(() => {
+                                        const desiredType =
+                                          item.recordType === 'card_bill' ? 'credit_card' : 'bank';
+                                        const matching = activeAccounts.filter((a) => a.type === desiredType);
+                                        const options = matching.length > 0 ? matching : activeAccounts;
+                                        return options.map((a) => (
+                                          <option key={a.id} value={a.id}>
+                                            {a.name}（
+                                            {a.owner === 'husband'
+                                              ? coupleNames.husband
+                                              : a.owner === 'wife'
+                                                ? coupleNames.wife
+                                                : '共通'}
+                                            ）
+                                          </option>
+                                        ));
+                                      })()}
+                                    </select>
+                                  </div>
+                                )}
+
+                                <div className="field">
+                                  <label className="field-label">
+                                    {item.recordType === 'investment_value'
+                                      ? '現在評価額（円）'
+                                      : item.recordType === 'bank_balance'
+                                        ? '読み取り残高（円）'
+                                        : '請求予定金額（円）'}
+                                  </label>
+                                  <input
+                                    type="number"
+                                    inputMode="numeric"
+                                    min={0}
+                                    className="input input-lg-amount tabular-nums"
+                                    placeholder="金額を確認・入力"
+                                    value={item.amountStr}
+                                    onChange={(e) =>
+                                      updateItem(item.id, { amountStr: e.target.value })
+                                    }
+                                  />
+                                </div>
+                              </div>
+
+                              {item.recordType === 'card_bill' && (
+                                <div className="field" style={{ maxWidth: 220 }}>
+                                  <label className="field-label">引き落とし予定日</label>
+                                  <input
+                                    type="date"
+                                    className="input"
+                                    value={item.dueDate}
+                                    onChange={(e) =>
+                                      updateItem(item.id, { dueDate: e.target.value })
+                                    }
+                                  />
+                                </div>
+                              )}
+                            </>
                           )}
 
                           {item.analysis && item.analysis.candidates.length > 0 && (

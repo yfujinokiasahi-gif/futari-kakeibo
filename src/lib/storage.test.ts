@@ -84,6 +84,7 @@ describe('storage merge and serialization', () => {
     expect(blank.transactions).toHaveLength(0);
     expect(blank.investments).toHaveLength(0);
     expect(blank.investmentSnapshots).toHaveLength(0);
+    expect(blank.utilityBills).toHaveLength(0);
     expect(blank.budgets.every((b) => b.limit === 0)).toBe(true);
   });
 
@@ -110,6 +111,18 @@ describe('storage merge and serialization', () => {
       isActive: true,
       updatedAt: '2026-12-08T01:00:00.000Z',
     });
+    demoWithUserEntry.utilityBills.push({
+      id: 'util-user-water-2026-12',
+      kind: 'water',
+      providerName: '水道局',
+      billingMonth: '2026-12',
+      amount: 7800,
+      coveredMonths: 2,
+      status: 'scheduled',
+      recordedBy: 'wife',
+      source: 'screenshot_ocr',
+      updatedAt: '2026-12-08T01:00:00.000Z',
+    });
 
     const cleaned = stripDemoSampleData(demoWithUserEntry, now);
     expect(cleaned.accounts).toHaveLength(7);
@@ -121,7 +134,45 @@ describe('storage merge and serialization', () => {
     expect(cleaned.investments).toHaveLength(1);
     expect(cleaned.investments[0].id).toBe('inv-user-real');
     expect(cleaned.investmentSnapshots).toHaveLength(0);
+    expect(cleaned.utilityBills).toHaveLength(1);
+    expect(cleaned.utilityBills[0].id).toBe('util-user-water-2026-12');
     expect(cleaned.budgets.every((b) => b.limit === 0)).toBe(true);
     expect(cleaned.deletedIds['bill-demo-olive']).toBe(now.toISOString());
+  });
+
+  it('merges concurrent utilityBills across husband & wife devices and handles legacy states missing utilityBills', () => {
+    const base = createBlankHouseholdState(new Date('2026-12-08T00:00:00.000Z'));
+    const husbandLocal = structuredClone(base);
+    const wifeRemote = structuredClone(base);
+
+    husbandLocal.utilityBills.push({
+      id: 'util-electricity-2026-12',
+      kind: 'electricity',
+      providerName: '東北電力',
+      billingMonth: '2026-12',
+      amount: 11800,
+      coveredMonths: 1,
+      status: 'scheduled',
+      recordedBy: 'husband',
+      source: 'email',
+      updatedAt: '2026-12-10T09:00:00.000Z',
+    });
+    wifeRemote.utilityBills.push({
+      id: 'util-water-2026-12',
+      kind: 'water',
+      providerName: '水道局',
+      billingMonth: '2026-12',
+      amount: 7800,
+      coveredMonths: 2,
+      status: 'scheduled',
+      recordedBy: 'wife',
+      source: 'screenshot_ocr',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+    });
+
+    const merged = mergeHouseholdStates(husbandLocal, wifeRemote);
+    expect(merged.utilityBills).toHaveLength(2);
+    expect(merged.utilityBills.some((u) => u.kind === 'electricity')).toBe(true);
+    expect(merged.utilityBills.some((u) => u.kind === 'water')).toBe(true);
   });
 });

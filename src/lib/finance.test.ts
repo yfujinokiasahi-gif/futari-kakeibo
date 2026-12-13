@@ -4,21 +4,25 @@ import {
   createDefaultInvestments,
   createDemoHouseholdState,
 } from '../data/presets';
+import { UtilityBill } from '../types/kakeibo';
 import {
   buildBalanceHistorySeries,
   buildCombinedAssetHistorySeries,
   buildCombinedYoYComparisonSeries,
+  buildUtilityMonthlySeries,
   buildYoYComparisonSeries,
   calculateCombinedYoYOverview,
   calculateInvestmentOverview,
   calculateMonthlyAssetChange,
   calculateMonthlySummary,
+  calculateUtilitySummaries,
   calculateWithdrawalSafety,
   calculateYoYOverview,
   createFixedCostTransactions,
   formatPercentSigned,
   formatYen,
   getPendingFixedCostsForMonth,
+  isFixedCostActiveInMonth,
 } from './finance';
 
 describe('finance calculations', () => {
@@ -346,5 +350,160 @@ describe('finance calculations', () => {
     const sbiSafety = safeties.find((s) => s.bankAccount.id === 'acc-sbi-husband');
     expect(sbiSafety).toBeDefined();
     expect(sbiSafety?.currentBalance).toBe(1240000);
+  });
+
+  it('tracks bimonthly water bills, monthly normalization, and check reminders accurately', () => {
+    const bills: UtilityBill[] = [
+      {
+        id: 'util-elec-prev',
+        kind: 'electricity',
+        providerName: '東北電力',
+        billingMonth: '2025-12',
+        amount: 10500,
+        coveredMonths: 1,
+        status: 'paid',
+        recordedBy: 'husband',
+        source: 'email',
+        updatedAt: '2025-12-20T00:00:00.000Z',
+      },
+      {
+        id: 'util-elec-curr',
+        kind: 'electricity',
+        providerName: '東北電力',
+        billingMonth: '2026-12',
+        amount: 11800,
+        coveredMonths: 1,
+        usageValue: 320,
+        usageUnit: 'kWh',
+        status: 'scheduled',
+        recordedBy: 'husband',
+        source: 'email',
+        updatedAt: '2026-12-10T00:00:00.000Z',
+      },
+      {
+        id: 'util-water-oct',
+        kind: 'water',
+        providerName: '水道局',
+        billingMonth: '2026-10',
+        amount: 7800,
+        coveredMonths: 2,
+        usageValue: 36,
+        usageUnit: 'm3',
+        status: 'paid',
+        recordedBy: 'wife',
+        source: 'screenshot_ocr',
+        updatedAt: '2026-10-25T00:00:00.000Z',
+      },
+    ];
+
+    // In November (1 month after Oct water bill), water is already checked!
+    const novSummary = calculateUtilitySummaries(bills, new Date('2026-11-15T10:00:00.000Z'));
+    const waterNov = novSummary.find((s) => s.kind === 'water');
+    expect(waterNov?.needsCheck).toBe(false);
+    expect(waterNov?.monthlyEquivalent).toBe(3900);
+
+    // In December (2 months after Oct water bill), water prompts check!
+    const decSummary = calculateUtilitySummaries(bills, new Date('2026-12-15T10:00:00.000Z'));
+    const waterDec = decSummary.find((s) => s.kind === 'water');
+    expect(waterDec?.needsCheck).toBe(true);
+
+    const elecDec = decSummary.find((s) => s.kind === 'electricity');
+    expect(elecDec?.needsCheck).toBe(false);
+    expect(elecDec?.yoyDiff).toBe(1300);
+
+    // Normalized chart series splits 7,800 evenly between 2026-09 and 2026-10
+    const norm = buildUtilityMonthlySeries(bills, 12, 'normalized', new Date('2026-12-15T10:00:00.000Z'));
+    expect(norm.find((p) => p.month === '2026-09')?.water).toBe(3900);
+    expect(norm.find((p) => p.month === '2026-10')?.water).toBe(3900);
+
+    const billed = buildUtilityMonthlySeries(bills, 12, 'billed', new Date('2026-12-15T10:00:00.000Z'));
+    expect(billed.find((p) => p.month === '2026-09')?.water).toBe(0);
+    expect(billed.find((p) => p.month === '2026-10')?.water).toBe(7800);
+  });
+
+  it('respects bimonthly parity for fixed costs and includes bank utility bills in withdrawal safety without double-counting', () => {
+    const blank = createBlankHouseholdState(new Date('2026-12-05T10:00:00.000Z'));
+    blank.snapshots.push({
+      id: 'snap-daishi',
+      accountId: 'acc-daishi-husband',
+      balance: 100000,
+      recordedAt: '2026-12-01T10:00:00.000Z',
+      recordedBy: 'husband',
+      source: 'manual',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    });
+    blank.fixedCosts.push({
+      id: 'fc-water-even',
+      title: '水道（偶数月）',
+      amount: 7800,
+      categoryId: 'utilities',
+      owner: 'shared',
+      accountId: 'acc-daishi-husband',
+      dayOfMonth: 27,
+      frequency: 'bimonthly',
+      bimonthlyParity: 'even',
+      isActive: true,
+      updatedAt: '2026-12-01T10:00:00.000Z',
+    });
+
+    expect(isFixedCostActiveInMonth(blank.fixedCosts[0], '2026-12')).toBe(true);
+    expect(isFixedCostActiveInMonth(blank.fixedCosts[0], '2026-11')).toBe(false);
+    expect(getPendingFixedCostsForMonth(blank.fixedCosts, [], '2026-11')).toHaveLength(0);
+    expect(getPendingFixedCostsForMonth(blank.fixedCosts, [], '2026-12')).toHaveLength(1);
+
+    const utils: UtilityBill[] = [
+      {
+        id: 'util-direct-bank',
+        kind: 'electricity',
+        providerName: '東北電力',
+        billingMonth: '2026-12',
+        amount: 11800,
+        coveredMonths: 1,
+        dueDate: '2026-12-26',
+        accountId: 'acc-daishi-husband', // bank direct debit -> counts
+        status: 'scheduled',
+        recordedBy: 'husband',
+        source: 'email',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        id: 'util-card-paid',
+        kind: 'gas',
+        providerName: 'ガス',
+        billingMonth: '2026-12',
+        amount: 6400,
+        coveredMonths: 1,
+        accountId: 'acc-olive-card', // card payment -> NOT direct-counted against bank
+        status: 'scheduled',
+        recordedBy: 'wife',
+        source: 'screenshot_ocr',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      },
+      {
+        id: 'util-slip-cash',
+        kind: 'water',
+        providerName: '水道局',
+        billingMonth: '2026-12',
+        amount: 7800,
+        coveredMonths: 2,
+        accountId: '', // postal payment slip -> NOT deducted from bank
+        status: 'scheduled',
+        recordedBy: 'wife',
+        source: 'screenshot_ocr',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      },
+    ];
+
+    const safeties = calculateWithdrawalSafety(
+      blank.accounts,
+      blank.snapshots,
+      blank.cardBills,
+      blank.fixedCosts,
+      '2026-12-05',
+      utils,
+    );
+    const daishi = safeties.find((s) => s.bankAccount.id === 'acc-daishi-husband');
+    expect(daishi?.scheduledDirectFixedTotal).toBe(7800 + 11800);
+    expect(daishi?.items.some((i) => i.kind === 'utility_bill')).toBe(true);
   });
 });

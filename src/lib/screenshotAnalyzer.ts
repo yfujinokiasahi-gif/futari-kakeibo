@@ -161,7 +161,7 @@ async function analyzeWithDirectGemini(
     )
     .join('\n');
 
-  const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、または引き落としお知らせメールのスクリーンショットから残高・請求予定額・投資評価額を抽出し、厳密なJSONで返してください。
+  const prompt = `あなたは日本の家計簿アプリのアシスタントです。添付された日本の銀行アプリ、クレジットカードアプリ、資産管理アプリ（Moneytree等）、SBI証券ポートフォリオ、引き落としお知らせメール、または電気（東北電力等）・ガス・水道の検針票/郵便通知/Web明細のスクリーンショットから残高・請求予定額・投資評価額・光熱費を抽出し、厳密なJSONで返してください。
 
 現在の操作ユーザー: ${activeOwnerLabel}
 登録済み口座・カード一覧:
@@ -171,25 +171,32 @@ ${accountListText}
 ${investmentListText || '（未登録）'}
 
 抽出ルール:
-1. 単一の銀行口座なら recordType="bank_balance"、単一のクレカ請求や引き落としメールなら recordType="card_bill"。
-2. ポイント残高や利用可能枠ではなく、預金残高・請求予定額・評価額を整数（円）で抽出してください。
+1. 単一の銀行口座なら recordType="bank_balance"、単一のクレカ請求なら recordType="card_bill"、電気・ガス・水道の検針票/請求明細（郵便・スクショ・よりそうeねっと等）なら recordType="utility_bill"。
+2. ポイント残高や利用可能枠、指針番号、お客様番号ではなく、預金残高・請求予定額・評価額を整数（円）で抽出してください。
 3. 第四北越銀行は現在の操作ユーザー (${activeOwnerLabel}) 側の口座を優先してください。
 4. Moneytreeの口座一覧、SBI証券の保有株/NISA/iDeCo一覧、または複数明細のある引き落とし通知メールのように「1枚の中に複数の口座・銘柄・明細」がある場合は、必ず batchItems 配列に各項目を入れてください。
    - 銀行残高: recordType="bank_balance", accountId に該当口座ID
    - クレカ請求: recordType="card_bill", accountId に該当カードID, dueDate="YYYY-MM-DD"
    - 株/NISA/iDeCo評価額: recordType="investment_value", investmentId に該当投資ID
+   - 光熱費（電気/ガス/水道）: recordType="utility_bill", utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth="YYYY-MM", coveredMonths=(水道や2ヶ月請求は 2、それ以外は 1), usageValue(数値), usageUnit=("kWh"|"m3"), dueDate="YYYY-MM-DD|null", accountId(振込票/現金なら null、引落口座/カードが明記されていれば該当ID)
+5. 単一の光熱費検針票/Web明細でも、必ず batchItems 配列に 1 件の utility_bill オブジェクトを入れてください。
 
 JSON出力形式:
 {
-  "recordType": "bank_balance" | "card_bill",
+  "recordType": "bank_balance" | "card_bill" | "utility_bill",
   "detectedPreset": "olive_bank" | "olive_card" | "daishi" | "sbi" | "yucho" | "dcard" | "other",
   "suggestedAccountId": "string",
   "amount": number | null,
   "candidates": [{ "amount": number, "label": "string", "score": number }],
   "batchItems": [{
-    "recordType": "bank_balance" | "card_bill" | "investment_value",
+    "recordType": "bank_balance" | "card_bill" | "investment_value" | "utility_bill",
     "accountId": "string | null",
     "investmentId": "string | null",
+    "utilityKind": "electricity" | "gas" | "water" | null,
+    "providerName": "string | null",
+    "coveredMonths": 1 | 2 | null,
+    "usageValue": number | null,
+    "usageUnit": "kWh" | "m3" | null,
     "label": "string",
     "amount": number,
     "dueDate": "YYYY-MM-DD | null",
@@ -241,22 +248,45 @@ JSON出力形式:
   const rawJson = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
   const parsed = JSON.parse(rawJson);
 
+  const topRecordType: ScreenshotAnalysisResult['recordType'] =
+    parsed.recordType === 'utility_bill'
+      ? 'utility_bill'
+      : parsed.recordType === 'card_bill'
+        ? 'card_bill'
+        : 'bank_balance';
   const detectedPreset: BankPresetKey = parsed.detectedPreset ?? 'other';
   const suggestedAccountId =
     accounts.some((a) => a.id === parsed.suggestedAccountId)
       ? parsed.suggestedAccountId
-      : matchAccountIdFromPreset(detectedPreset, accounts, activeOwner);
+      : topRecordType === 'utility_bill'
+        ? ''
+        : matchAccountIdFromPreset(detectedPreset, accounts, activeOwner);
 
   const batchItems: BatchDetectedItem[] | undefined = Array.isArray(parsed.batchItems)
     ? parsed.batchItems
         .filter((x: unknown): x is BatchDetectedItem => Boolean(x && typeof x === 'object'))
         .map((x: BatchDetectedItem) => ({
           recordType:
-            x.recordType === 'card_bill' || x.recordType === 'investment_value'
+            x.recordType === 'card_bill' ||
+            x.recordType === 'investment_value' ||
+            x.recordType === 'utility_bill'
               ? x.recordType
               : 'bank_balance',
           accountId: x.accountId ?? undefined,
           investmentId: x.investmentId ?? undefined,
+          utilityKind: x.utilityKind ?? undefined,
+          providerName: x.providerName ?? undefined,
+          coveredMonths:
+            x.coveredMonths === 2 || x.utilityKind === 'water' ? (2 as const) : (1 as const),
+          usageValue: typeof x.usageValue === 'number' ? x.usageValue : undefined,
+          usageUnit:
+            x.usageUnit === 'kWh' || x.usageUnit === 'm3'
+              ? x.usageUnit
+              : x.utilityKind === 'electricity'
+                ? 'kWh'
+                : x.utilityKind
+                  ? 'm3'
+                  : undefined,
           label: x.label || '',
           amount: typeof x.amount === 'number' ? Math.round(x.amount) : 0,
           dueDate: x.dueDate ?? undefined,
@@ -269,7 +299,7 @@ JSON出力形式:
 
   return {
     engine: 'gemini',
-    recordType: parsed.recordType === 'card_bill' ? 'card_bill' : 'bank_balance',
+    recordType: topRecordType,
     detectedPreset,
     suggestedAccountId,
     amount: typeof parsed.amount === 'number' ? Math.round(parsed.amount) : null,
@@ -324,7 +354,9 @@ async function analyzeWithServerProxy(
 
     const suggestedAccountId = accounts.some((a) => a.id === parsed.suggestedAccountId)
       ? parsed.suggestedAccountId
-      : matchAccountIdFromPreset(parsed.detectedPreset, accounts, activeOwner);
+      : parsed.recordType === 'utility_bill'
+        ? ''
+        : matchAccountIdFromPreset(parsed.detectedPreset, accounts, activeOwner);
 
     return {
       ...parsed,
@@ -452,7 +484,10 @@ export type SamplePresetId =
   | 'sbi'
   | 'smbc_email'
   | 'moneytree_list'
-  | 'sbi_portfolio';
+  | 'sbi_portfolio'
+  | 'tohoku_electric'
+  | 'gas_slip'
+  | 'water_slip';
 
 interface SamplePresetSpec {
   id: SamplePresetId;
@@ -565,6 +600,36 @@ const SAMPLE_SPECS: Record<SamplePresetId, SamplePresetSpec> = {
       '三菱UFJ(8306)  385,000円',
       'SBI iDeCo  670,000円',
     ],
+  },
+  tohoku_electric: {
+    id: 'tohoku_electric',
+    fileName: 'sample-tohoku-electric.png',
+    headerBg: '#B86914',
+    brandTitle: '東北電力 よりそうeねっと',
+    subTitle: '2026年12月分 電気料金のお知らせ',
+    label: 'ご請求予定金額',
+    amountText: '11,800円',
+    extraLines: ['東北電力 従量電灯B', '使用電力量 320 kWh', '引落予定日：2026年12月26日'],
+  },
+  gas_slip: {
+    id: 'gas_slip',
+    fileName: 'sample-gas-slip.png',
+    headerBg: '#A64639',
+    brandTitle: 'ガスご使用量・料金のお知らせ（郵便）',
+    subTitle: '2026年12月分 都市ガス',
+    label: '今回ご請求額',
+    amountText: '6,400円',
+    extraLines: ['ガスご使用量 38 m3', '納期限：2026年12月27日'],
+  },
+  water_slip: {
+    id: 'water_slip',
+    fileName: 'sample-water-slip.png',
+    headerBg: '#246680',
+    brandTitle: '上下水道使用量・料金のお知らせ',
+    subTitle: '11月〜12月分（2ヶ月分）',
+    label: '今回ご請求予定額',
+    amountText: '7,800円',
+    extraLines: ['11月〜12月分（2ヶ月分）', 'ご使用水量 36 m3', '納期限：2026年12月28日'],
   },
 };
 

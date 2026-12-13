@@ -3,6 +3,7 @@ import {
   Account,
   BalanceSnapshot,
   BankSafetySummary,
+  BillingFrequency,
   CardBill,
   CategoryId,
   FixedCostTemplate,
@@ -12,6 +13,8 @@ import {
   MonthlySummary,
   MemberRole,
   Transaction,
+  UtilityBill,
+  UtilityKind,
   WithdrawalSafetyItem,
 } from '../types/kakeibo';
 
@@ -123,12 +126,21 @@ function makeFixedCostDueDate(referenceDateISO: string, dayOfMonth: number): str
   return `${y}-${String(m).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
 }
 
+export function isFixedCostActiveInMonth(fc: FixedCostTemplate, month: string): boolean {
+  if (fc.frequency !== 'bimonthly') return true;
+  const monthNum = Number(month.split('-')[1] ?? '0');
+  if (!Number.isFinite(monthNum) || monthNum <= 0) return true;
+  if (fc.bimonthlyParity === 'odd') return monthNum % 2 === 1;
+  return monthNum % 2 === 0;
+}
+
 /**
  * Evaluates withdrawal safety for every active bank account.
  * Includes:
  * 1) Scheduled credit card bills whose card links to this bank via `withdrawalAccountId`.
- * 2) Active direct-debit fixed costs whose `accountId === bank.id` and `dayOfMonth >= referenceDay`.
- * Fixed costs paid via credit card are NEVER double-counted here.
+ * 2) Active direct-debit fixed costs whose `accountId === bank.id` and `dayOfMonth >= referenceDay` (respecting monthly/bimonthly).
+ * 3) Scheduled direct-debit utility bills whose `accountId === bank.id` (never credit cards or postal payment slips).
+ * Fixed costs / utilities paid via credit card are NEVER double-counted here.
  */
 export function calculateWithdrawalSafety(
   accounts: Account[],
@@ -136,6 +148,7 @@ export function calculateWithdrawalSafety(
   cardBills: CardBill[],
   fixedCosts: FixedCostTemplate[],
   referenceDateISO = getTodayISO(),
+  utilityBills: UtilityBill[] = [],
 ): BankSafetySummary[] {
   const latestMap = getLatestBalances(accounts, snapshots);
   const bankAccounts = accounts.filter((a) => a.type === 'bank' && a.isActive);
@@ -175,6 +188,7 @@ export function calculateWithdrawalSafety(
     for (const fc of fixedCosts) {
       if (!fc.isActive) continue;
       if (fc.accountId !== bank.id) continue; // Only direct debits from this bank
+      if (!isFixedCostActiveInMonth(fc, refMonth)) continue;
       if (fc.dayOfMonth < refDay) continue;
       const dueDate = makeFixedCostDueDate(referenceDateISO, fc.dayOfMonth);
       if (!dueDate.startsWith(refMonth)) continue;
@@ -185,6 +199,21 @@ export function calculateWithdrawalSafety(
         title: fc.title,
         amount: fc.amount,
         dueDate,
+        sourceAccountId: bank.id,
+      });
+    }
+
+    // 3. Direct-bank scheduled utility bills (strictly active bank accounts only)
+    for (const ub of utilityBills) {
+      if (ub.status !== 'scheduled') continue;
+      if (!ub.accountId || ub.accountId !== bank.id) continue;
+      scheduledDirectFixedTotal += ub.amount;
+      items.push({
+        id: ub.id,
+        kind: 'utility_bill',
+        title: ub.providerName,
+        amount: ub.amount,
+        dueDate: ub.dueDate || `${ub.billingMonth}-27`,
         sourceAccountId: bank.id,
       });
     }
@@ -926,7 +955,9 @@ export function getPendingFixedCostsForMonth(
       .filter((t) => t.date.startsWith(month) && t.fixedCostId)
       .map((t) => t.fixedCostId as string),
   );
-  return fixedCosts.filter((fc) => fc.isActive && !appliedIds.has(fc.id));
+  return fixedCosts.filter(
+    (fc) => fc.isActive && isFixedCostActiveInMonth(fc, month) && !appliedIds.has(fc.id),
+  );
 }
 
 export function createFixedCostTransactions(
@@ -986,4 +1017,209 @@ export function calculateMonthlyAssetChange(
     wifeTotal: curr.wifeTotal,
     sharedTotal: curr.sharedTotal,
   };
+}
+
+export const UTILITY_META: Record<
+  UtilityKind,
+  {
+    label: string;
+    shortLabel: string;
+    defaultProvider: string;
+    defaultCoveredMonths: 1 | 2;
+    usageUnit: 'kWh' | 'm3';
+    color: string;
+  }
+> = {
+  electricity: {
+    label: '電気（東北電力）',
+    shortLabel: '電気',
+    defaultProvider: '東北電力',
+    defaultCoveredMonths: 1,
+    usageUnit: 'kWh',
+    color: '#D9822B',
+  },
+  gas: {
+    label: 'ガス',
+    shortLabel: 'ガス',
+    defaultProvider: 'ガス',
+    defaultCoveredMonths: 1,
+    usageUnit: 'm3',
+    color: '#C45B4D',
+  },
+  water: {
+    label: '水道（2ヶ月ごと）',
+    shortLabel: '水道',
+    defaultProvider: '水道局',
+    defaultCoveredMonths: 2,
+    usageUnit: 'm3',
+    color: '#2E7D9B',
+  },
+};
+
+export interface UtilityKindSummary {
+  kind: UtilityKind;
+  label: string;
+  shortLabel: string;
+  defaultCycle: BillingFrequency;
+  latestBill: UtilityBill | null;
+  monthlyEquivalent: number;
+  previousBill: UtilityBill | null;
+  lastYearBill: UtilityBill | null;
+  yoyDiff: number | null;
+  needsCheck: boolean;
+  statusMessage: string;
+  nextExpectedMonth: string | null;
+}
+
+export function calculateUtilitySummaries(
+  utilityBills: UtilityBill[],
+  now = new Date(),
+): UtilityKindSummary[] {
+  const currentMonth = getCurrentMonth(now);
+  const [currY, currM] = currentMonth.split('-').map(Number);
+
+  const kinds: UtilityKind[] = ['electricity', 'gas', 'water'];
+  return kinds.map((kind) => {
+    const meta = UTILITY_META[kind];
+    const sorted = utilityBills
+      .filter((b) => b.kind === kind)
+      .sort(
+        (a, b) =>
+          b.billingMonth.localeCompare(a.billingMonth) ||
+          b.updatedAt.localeCompare(a.updatedAt),
+      );
+
+    const latestBill = sorted[0] ?? null;
+    const previousBill = sorted[1] ?? null;
+    const monthlyEquivalent = latestBill
+      ? Math.round(latestBill.amount / (latestBill.coveredMonths || 1))
+      : 0;
+    const lastYearMonth = latestBill ? shiftMonth(latestBill.billingMonth, -12) : null;
+    const lastYearBill = lastYearMonth
+      ? sorted.find((b) => b.billingMonth === lastYearMonth) ?? null
+      : null;
+    const yoyDiff =
+      latestBill && lastYearBill ? latestBill.amount - lastYearBill.amount : null;
+
+    const step = kind === 'water' ? latestBill?.coveredMonths || 2 : 1;
+
+    if (!latestBill) {
+      return {
+        kind,
+        label: meta.label,
+        shortLabel: meta.shortLabel,
+        defaultCycle: kind === 'water' ? 'bimonthly' : 'monthly',
+        latestBill: null,
+        monthlyEquivalent: 0,
+        previousBill: null,
+        lastYearBill: null,
+        yoyDiff: null,
+        needsCheck: true,
+        statusMessage:
+          kind === 'electricity'
+            ? '未登録（メール自動 / スクショ対応）'
+            : '未登録（検針票・郵便を撮影）',
+        nextExpectedMonth: currentMonth,
+      };
+    }
+
+    const [billY, billM] = latestBill.billingMonth.split('-').map(Number);
+    const monthsSinceLatest = (currY - billY) * 12 + (currM - billM);
+    const needsCheck = monthsSinceLatest >= step;
+    const nextExpectedMonth = shiftMonth(latestBill.billingMonth, step);
+    const billMonthNum = Number(latestBill.billingMonth.split('-')[1]);
+    const nextMonthNum = Number(nextExpectedMonth.split('-')[1]);
+
+    let statusMessage: string;
+    if (needsCheck) {
+      statusMessage =
+        kind === 'water'
+          ? `${billMonthNum}月分まで記録済・${nextMonthNum}月検針票を確認`
+          : `${billMonthNum}月分まで記録済・最新分を確認`;
+    } else if (kind === 'water') {
+      statusMessage = `${billMonthNum}月請求を確認済（次回 ${nextMonthNum}月頃）`;
+    } else {
+      statusMessage = `${billMonthNum}月分 確認済`;
+    }
+
+    return {
+      kind,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      defaultCycle: kind === 'water' ? 'bimonthly' : 'monthly',
+      latestBill,
+      monthlyEquivalent,
+      previousBill,
+      lastYearBill,
+      yoyDiff,
+      needsCheck,
+      statusMessage,
+      nextExpectedMonth,
+    };
+  });
+}
+
+export interface UtilityChartPoint {
+  month: string;
+  label: string;
+  fullLabel: string;
+  electricity: number;
+  gas: number;
+  water: number;
+  total: number;
+}
+
+export function buildUtilityMonthlySeries(
+  utilityBills: UtilityBill[],
+  monthsCount = 12,
+  mode: 'billed' | 'normalized' = 'normalized',
+  now = new Date(),
+): UtilityChartPoint[] {
+  const buckets = new Map<string, { electricity: number; gas: number; water: number }>();
+  const months: string[] = [];
+
+  for (let i = monthsCount - 1; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    months.push(key);
+    buckets.set(key, { electricity: 0, gas: 0, water: 0 });
+  }
+
+  for (const bill of utilityBills) {
+    if (mode === 'normalized' && bill.coveredMonths === 2) {
+      const firstHalf = Math.round(bill.amount / 2);
+      const secondHalf = bill.amount - firstHalf;
+      const prevMonth = shiftMonth(bill.billingMonth, -1);
+
+      const curBucket = buckets.get(bill.billingMonth);
+      if (curBucket) curBucket[bill.kind] += firstHalf;
+      const prevBucket = buckets.get(prevMonth);
+      if (prevBucket) prevBucket[bill.kind] += secondHalf;
+    } else {
+      const bucket = buckets.get(bill.billingMonth);
+      if (bucket) {
+        bucket[bill.kind] += bill.amount;
+      }
+    }
+  }
+
+  return months.map((month, idx) => {
+    const [yStr, mStr] = month.split('-');
+    const mNum = Number(mStr);
+    const label =
+      monthsCount > 6 && (mNum === 1 || idx === 0)
+        ? `${yStr.slice(2)}/${mNum}月`
+        : `${mNum}月`;
+    const fullLabel = `${yStr}年${mNum}月`;
+    const vals = buckets.get(month) ?? { electricity: 0, gas: 0, water: 0 };
+    return {
+      month,
+      label,
+      fullLabel,
+      electricity: vals.electricity,
+      gas: vals.gas,
+      water: vals.water,
+      total: vals.electricity + vals.gas + vals.water,
+    };
+  });
 }

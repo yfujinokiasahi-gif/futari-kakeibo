@@ -46,6 +46,7 @@ export function stripDemoSampleData(
     state.investmentSnapshots ?? [],
     (s) => s.source === 'seed',
   );
+  const utilityBills = filterOut(state.utilityBills ?? []);
 
   const defaultBudgetMap = new Map(
     createDefaultBudgets().map((b) => [b.categoryId, b.limit]),
@@ -68,6 +69,7 @@ export function stripDemoSampleData(
     budgets,
     investments,
     investmentSnapshots,
+    utilityBills,
     deletedIds,
     updatedAt: changed ? nowIso : state.updatedAt,
   };
@@ -162,6 +164,7 @@ export function loadHouseholdState(): HouseholdState {
       investmentSnapshots: Array.isArray(parsed.investmentSnapshots)
         ? parsed.investmentSnapshots
         : [],
+      utilityBills: Array.isArray(parsed.utilityBills) ? parsed.utilityBills : [],
       deletedIds: parsed.deletedIds ?? {},
     };
 
@@ -294,6 +297,11 @@ export function mergeHouseholdStates(
       remote.investmentSnapshots ?? [],
       deletedIds,
     ),
+    utilityBills: mergeEntityList(
+      local.utilityBills ?? [],
+      remote.utilityBills ?? [],
+      deletedIds,
+    ),
     deletedIds,
     updatedAt: new Date(Math.max(localUpdated, remoteUpdated, Date.now())).toISOString(),
   };
@@ -323,6 +331,9 @@ export function parseImportedHouseholdJson(jsonText: string): HouseholdState {
         investmentSnapshots: Array.isArray(wrapped.state.investmentSnapshots)
           ? wrapped.state.investmentSnapshots
           : [],
+        utilityBills: Array.isArray(wrapped.state.utilityBills)
+          ? wrapped.state.utilityBills
+          : [],
         deletedIds: wrapped.state.deletedIds ?? {},
       };
     }
@@ -334,6 +345,7 @@ export function parseImportedHouseholdJson(jsonText: string): HouseholdState {
       investmentSnapshots: Array.isArray(parsed.investmentSnapshots)
         ? parsed.investmentSnapshots
         : [],
+      utilityBills: Array.isArray(parsed.utilityBills) ? parsed.utilityBills : [],
       deletedIds: parsed.deletedIds ?? {},
     };
   }
