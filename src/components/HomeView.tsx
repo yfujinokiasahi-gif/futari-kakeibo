@@ -459,7 +459,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               onClick={() => onOpenScreenshot()}
             >
               <Camera size={13} />
-              検針票・スクショ読取
+              検針票・PDF・スクショ読取
             </button>
             <button
               type="button"

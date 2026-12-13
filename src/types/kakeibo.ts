@@ -236,6 +236,7 @@ export interface BatchDetectedItem {
   coveredMonths?: 1 | 2;
   usageValue?: number;
   usageUnit?: 'kWh' | 'm3';
+  utilityStatus?: 'scheduled' | 'paid';
   label: string;
   amount: number;
   dueDate?: string;

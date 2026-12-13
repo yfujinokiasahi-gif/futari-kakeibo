@@ -1065,6 +1065,213 @@ export function parseUtilitySlipOcrText(
   };
 }
 
+export function parseUtilityHistoryTableText(
+  normalizedText: string,
+  _referenceDate = new Date(),
+): {
+  items: BatchDetectedItem[];
+  providerLabel: string;
+  summary: string;
+} | null {
+  if (/moneytree|口座一覧|保有資産一覧|全資産|◆明細/i.test(normalizedText)) {
+    return null;
+  }
+
+  const isWater = /水道(?:使用|ご使用)実績|上下水道.*実績|水道料金.*ご使用水量/.test(
+    normalizedText,
+  );
+  const isGas = /ガス(?:使用|ご使用)実績|ガス料金.*ご使用量/.test(normalizedText);
+  const isElectric =
+    /電気ご使用実績|ご使用電力量|東北電力|よりそう|電気料金|\bk\s*w\s*h\b/i.test(normalizedText);
+
+  if (!isWater && !isGas && !isElectric) {
+    return null;
+  }
+
+  const kind: UtilityKind = isWater ? 'water' : isGas ? 'gas' : 'electricity';
+  let providerName =
+    kind === 'electricity' ? '東北電力' : kind === 'gas' ? 'ガス' : '水道局';
+  if (kind === 'electricity' && !/東北電力|よりそう|tohoku-epco/i.test(normalizedText)) {
+    const pm = normalizedText.match(/([^\s　]+電力)/);
+    providerName = pm ? pm[1].slice(0, 20) : '電気';
+  }
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const extractRowBillingMonth = (
+    line: string,
+  ): { billingMonth: string; tokenEnd: number; isTwoMonthSpan: boolean } | null => {
+    const trimmed = line.trim();
+    const prefixMatch = trimmed.match(/^(?:[•・*\-]?\s*(?:\d+\s+)?)/);
+    const offset = prefixMatch ? prefixMatch[0].length : 0;
+    const target = trimmed.slice(offset);
+
+    const spanM = target.match(
+      /^(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月?\s*[〜~\-・]\s*(\d{1,2})\s*月(?:\s*分)?/,
+    );
+    if (spanM) {
+      let y = spanM[1] ? Number(spanM[1]) : _referenceDate.getFullYear();
+      const m1 = Number(spanM[2]);
+      const m2 = Number(spanM[3]);
+      if (m1 >= 1 && m1 <= 12 && m2 >= 1 && m2 <= 12) {
+        if (m1 > m2 && spanM[1]) y += 1;
+        return {
+          billingMonth: `${y}-${pad2(m2)}`,
+          tokenEnd: offset + spanM[0].length,
+          isTwoMonthSpan: true,
+        };
+      }
+    }
+
+    const adM = target.match(
+      /^(\d{4})\s*[年./-]\s*(\d{1,2})\s*月(?:\s*分)?(?!\s*\d{1,2}\s*日)/,
+    );
+    if (adM) {
+      const y = Number(adM[1]);
+      const m = Number(adM[2]);
+      if (y >= 2015 && y <= 2050 && m >= 1 && m <= 12) {
+        return {
+          billingMonth: `${y}-${pad2(m)}`,
+          tokenEnd: offset + adM[0].length,
+          isTwoMonthSpan: false,
+        };
+      }
+    }
+
+    const reiwaM = target.match(
+      /^(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*月(?:\s*分)?(?!\s*\d{1,2}\s*日)/i,
+    );
+    if (reiwaM) {
+      const y = 2018 + (reiwaM[1] === '元' ? 1 : Number(reiwaM[1]));
+      const m = Number(reiwaM[2]);
+      if (y >= 2019 && y <= 2050 && m >= 1 && m <= 12) {
+        return {
+          billingMonth: `${y}-${pad2(m)}`,
+          tokenEnd: offset + reiwaM[0].length,
+          isTwoMonthSpan: false,
+        };
+      }
+    }
+
+    return null;
+  };
+
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const byMonth = new Map<string, BatchDetectedItem>();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const startMatch = extractRowBillingMonth(lines[i]);
+    if (!startMatch) continue;
+
+    let combined = lines[i];
+    if (!/[\d,]+円/.test(combined)) {
+      for (let j = i + 1; j < Math.min(lines.length, i + 3); j += 1) {
+        if (extractRowBillingMonth(lines[j])) break;
+        combined = `${combined} ${lines[j]}`;
+        i = j;
+        if (/円/.test(combined)) break;
+      }
+    }
+
+    const rest = combined
+      .slice(startMatch.tokenEnd)
+      .replace(/(\d{1,3})\.(\d{3})(?=円|\s|$)/g, '$1,$2');
+
+    // Usage extraction on remainder
+    const usageMatch = rest.match(/(\d{1,5}(?:,\d{3})*(?:\.\d+)?)\s*(k\s*w\s*h|m\s*[3³]|㎥)/i);
+    const usageValue = usageMatch ? Number(usageMatch[1].replace(/,/g, '')) : undefined;
+    const usageUnit: 'kWh' | 'm3' = kind === 'electricity' ? 'kWh' : 'm3';
+
+    // Yen amounts extraction on remainder (skip dates)
+    const cleanForYen = rest
+      .replace(/\d{4}\s*[年/-]\s*\d{1,2}\s*[月/-]\s*\d{1,2}\s*日?/g, ' ')
+      .replace(/(?:令和|R)\s*(?:元|\d{1,2})\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?/gi, ' ');
+    const amounts: number[] = [];
+    const yenPattern = /(?:¥|\\)?\s*(\d{1,3}(?:,\d{3})+|\d{2,7})\s*円/g;
+    let ym: RegExpExecArray | null;
+    while ((ym = yenPattern.exec(cleanForYen)) !== null) {
+      const val = Math.round(Number(ym[1].replace(/,/g, '')));
+      if (Number.isFinite(val) && val >= 100 && val <= 9999999) {
+        amounts.push(val);
+      }
+    }
+
+    if (amounts.length === 0) continue;
+
+    // Tax sub-column rule: 東北電力「電気料金」「消費税等（再）」→ keep 電気料金 (amounts[0]), never sum
+    const amount =
+      amounts.length === 1 || /消費税/.test(normalizedText) || amounts[0] >= amounts[1] * 3
+        ? amounts[0]
+        : Math.max(...amounts);
+
+    // Payment date extraction (入金日 / 引落日) after billingMonth
+    let dueDate: string | undefined;
+    const adDate = rest.match(/(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/);
+    if (adDate) {
+      const y = Number(adDate[1]);
+      const m = Number(adDate[2]);
+      const d = Number(adDate[3]);
+      if (y >= 2015 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        dueDate = `${y}-${pad2(m)}-${pad2(d)}`;
+      }
+    } else {
+      const rwDate = rest.match(
+        /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?/i,
+      );
+      if (rwDate) {
+        const y = 2018 + (rwDate[1] === '元' ? 1 : Number(rwDate[1]));
+        const m = Number(rwDate[2]);
+        const d = Number(rwDate[3]);
+        if (y >= 2019 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+          dueDate = `${y}-${pad2(m)}-${pad2(d)}`;
+        }
+      }
+    }
+
+    const coveredMonths: 1 | 2 = kind === 'water' || startMatch.isTwoMonthSpan ? 2 : 1;
+    const utilityStatus: 'paid' | 'scheduled' = dueDate ? 'paid' : 'scheduled';
+    const mNum = Number(startMatch.billingMonth.split('-')[1]);
+    const usageLabel =
+      usageValue !== undefined && Number.isFinite(usageValue) ? ` (${usageValue}${usageUnit})` : '';
+
+    byMonth.set(startMatch.billingMonth, {
+      recordType: 'utility_bill',
+      utilityKind: kind,
+      providerName,
+      coveredMonths,
+      usageValue: usageValue !== undefined && Number.isFinite(usageValue) ? usageValue : undefined,
+      usageUnit,
+      utilityStatus,
+      label: `${providerName} ${startMatch.billingMonth}（${mNum}月分${coveredMonths === 2 ? '・2ヶ月分' : ''}）`,
+      amount,
+      dueDate,
+      billingMonth: startMatch.billingMonth,
+      confidence: 'high',
+      note: `使用実績一覧より取込${usageLabel}`,
+    });
+  }
+
+  const items = Array.from(byMonth.values()).sort((a, b) =>
+    (b.billingMonth ?? '').localeCompare(a.billingMonth ?? ''),
+  );
+
+  if (items.length < 2) {
+    return null;
+  }
+
+  const kindLabel = kind === 'electricity' ? '電気' : kind === 'gas' ? 'ガス' : '水道';
+  const latest = items[0];
+  const oldest = items[items.length - 1];
+  return {
+    items,
+    providerLabel: `${providerName} ${kindLabel}使用実績一覧`,
+    summary: `${providerName} ${items.length}ヶ月分（${oldest.billingMonth}〜${latest.billingMonth}）を一括検出しました`,
+  };
+}
+
 export function parseOcrTextToBankData(
   rawText: string,
   accounts: Account[],
@@ -1073,6 +1280,30 @@ export function parseOcrTextToBankData(
   investments: InvestmentAsset[] = [],
 ): ScreenshotAnalysisResult {
   const normalized = normalizeJapaneseNumberText(rawText);
+
+  // 0. Check multi-month utility history tables (e.g. 東北電力「電気ご使用実績」PDF / 画面) BEFORE single-slip/email detection
+  const historyTable = parseUtilityHistoryTableText(normalized, referenceDate);
+  if (historyTable) {
+    const first = historyTable.items[0];
+    return {
+      engine: 'ocr',
+      recordType: 'utility_bill',
+      detectedPreset: 'other',
+      suggestedAccountId: '',
+      amount: first.amount,
+      candidates: historyTable.items.slice(0, 6).map((item) => ({
+        amount: item.amount,
+        label: item.label,
+        score: 12,
+      })),
+      batchItems: historyTable.items,
+      dueDate: first.dueDate,
+      billingMonth: first.billingMonth,
+      confidence: 'high',
+      rawText,
+      summary: historyTable.summary,
+    };
+  }
 
   // 1. Check if the screenshot is a billing email (SMBC 口座引き落としお知らせ, Vpass, dカード GOLD, 東北電力)
   const looksLikeBillingEmail =

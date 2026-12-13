@@ -141,6 +141,12 @@ const SAMPLE_BUTTONS: Array<{ id: SamplePresetId; label: string; hintText: strin
       '東北電力 よりそうeねっと\n2026年12月分 電気料金のお知らせ\nご請求予定金額 11,800円\n使用電力量 320 kWh\n引落予定日：2026年12月26日',
   },
   {
+    id: 'tohoku_jisseki_12m',
+    label: '東北電力 実績一覧（4ヶ月一括）',
+    hintText:
+      '電気ご使用実績\n東北電力\n2026年08月 205kWh 6,800円 618円 2026年08月25日\n2026年09月 188kWh 6,150円 559円 2026年09月25日\n2026年10月 196kWh 6,420円 583円 2026年10月26日\n2026年11月 240kWh 7,950円 722円 -',
+  },
+  {
     id: 'gas_slip',
     label: 'ガス検針票・郵便（¥6,400）',
     hintText:
@@ -364,7 +370,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
             coveredMonths: b.coveredMonths ?? (uKind === 'water' ? 2 : 1),
             usageStr: b.usageValue !== undefined ? String(b.usageValue) : '',
             usageUnit: b.usageUnit ?? uMeta.usageUnit,
-            utilityStatus: 'scheduled',
+            utilityStatus: b.utilityStatus ?? 'scheduled',
             amountStr: b.amount > 0 ? String(b.amount) : '',
             dueDate:
               b.recordType === 'utility_bill'
@@ -438,7 +444,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                   usageStr:
                     singleUtil.usageValue !== undefined ? String(singleUtil.usageValue) : '',
                   usageUnit: singleUtil.usageUnit ?? uMeta.usageUnit,
-                  utilityStatus: 'scheduled',
+                  utilityStatus: singleUtil.utilityStatus ?? 'scheduled',
                   amountStr: singleUtil.amount > 0 ? String(singleUtil.amount) : '',
                   dueDate: singleUtil.dueDate ?? finalResult.dueDate ?? '',
                   noteOverride: singleUtil.note,
@@ -1144,24 +1150,27 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
             onDrop={(e) => {
               e.preventDefault();
               setIsDragOver(false);
-              const files = Array.from(e.dataTransfer.files).filter((f) =>
-                f.type.startsWith('image/'),
+              const files = Array.from(e.dataTransfer.files).filter(
+                (f) =>
+                  f.type.startsWith('image/') ||
+                  f.type === 'application/pdf' ||
+                  /\.pdf$/i.test(f.name),
               );
               if (files.length > 0) void enqueueFiles(files);
             }}
           >
             <Upload size={24} color="var(--ink-primary)" />
             <div style={{ fontWeight: 700, fontSize: 14 }}>
-              郵便の検針票（カメラ撮影）・スクショを選択（複数枚まとめてOK）
+              郵便の検針票（写真）・スクショ・PDFを選択（複数まとめてOK）
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-              銀行・クレカ・Moneytree・電気・ガス・水道の検針票を読み取れます
+              銀行・クレカ・Moneytree・電気（東北電力PDF/画面）・ガス・水道の検針票を読み取れます
             </div>
             <input
               ref={fileInputRef}
               id="screenshot-file-input"
               type="file"
-              accept="image/*"
+              accept="image/*,application/pdf,.pdf"
               multiple
               style={{ display: 'none' }}
               onChange={(e) => {
@@ -1177,7 +1186,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               onClick={() => fileInputRef.current?.click()}
             >
               <ImagePlus size={16} />
-              写真を撮る / スクショを選ぶ
+              写真を撮る / スクショ・PDFを選ぶ
             </button>
           </div>
 
@@ -1240,19 +1249,104 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
           {/* Review Queue */}
           {queue.length > 0 && (
             <div className="list-stack">
-              {queue.map((item) => {
+              {(() => {
+                const readyUtilityRows = queue.filter(
+                  (q) => q.status === 'ready' && q.recordType === 'utility_bill',
+                );
+                if (readyUtilityRows.length < 2) return null;
+                const paidCount = readyUtilityRows.filter(
+                  (q) => q.utilityStatus === 'paid',
+                ).length;
+                const scheduledCount = readyUtilityRows.length - paidCount;
+                const totalYen = readyUtilityRows.reduce(
+                  (sum, q) => sum + (Number(q.amountStr.replace(/[^0-9]/g, '')) || 0),
+                  0,
+                );
+                const firstAccount = readyUtilityRows[0].accountId;
+                const bulkSelectValue = readyUtilityRows.every(
+                  (q) => q.accountId === firstAccount,
+                )
+                  ? firstAccount
+                  : '';
+
+                return (
+                  <div
+                    id="utility-bulk-bar"
+                    style={{
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 12,
+                      padding: '10px 12px',
+                      background: '#FAF8F3',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, color: 'var(--ink-heading)' }}>
+                      <strong>光熱費 {readyUtilityRows.length}件</strong>
+                      <span style={{ color: 'var(--ink-secondary)', marginLeft: 8 }}>
+                        支払済 {paidCount}件 · 支払予定 {scheduledCount}件 · 合計 ¥
+                        {totalYen.toLocaleString('ja-JP')}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <label
+                        htmlFor="utility-bulk-account-select"
+                        style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-heading)' }}
+                      >
+                        支払方法・口座をまとめて設定
+                      </label>
+                      <select
+                        id="utility-bulk-account-select"
+                        className="select"
+                        style={{ minWidth: 200, width: 'auto' }}
+                        value={bulkSelectValue}
+                        onChange={(e) => {
+                          const nextAccountId = e.target.value;
+                          setQueue((prev) =>
+                            prev.map((q) =>
+                              q.recordType === 'utility_bill'
+                                ? { ...q, accountId: nextAccountId }
+                                : q,
+                            ),
+                          );
+                        }}
+                      >
+                        <option value="">振込票・コンビニ・現金</option>
+                        {activeAccounts.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {queue.map((item, qIdx) => {
                 const isDaishi =
                   item.accountId === 'acc-daishi-husband' ||
                   item.accountId === 'acc-daishi-wife';
+                const firstThumbIdx = queue.findIndex((q) => q.previewUrl === item.previewUrl);
+                const showThumb = firstThumbIdx === qIdx;
                 return (
-                  <div key={item.id} className="queue-item">
-                    <div className="queue-thumb-wrap">
-                      <img
-                        src={item.previewUrl}
-                        alt={item.fileName}
-                        className="queue-thumb"
-                      />
-                    </div>
+                  <div
+                    key={item.id}
+                    className="queue-item"
+                    style={!showThumb ? { gridTemplateColumns: '1fr' } : undefined}
+                  >
+                    {showThumb && (
+                      <div className="queue-thumb-wrap">
+                        <img
+                          src={item.previewUrl}
+                          alt={item.fileName}
+                          className="queue-thumb"
+                        />
+                      </div>
+                    )}
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>
                       <div
@@ -1263,8 +1357,15 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                           gap: 8,
                         }}
                       >
-                        <div style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {item.fileName}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                          {!showThumb && (
+                            <span className="pill pill-neutral" style={{ flexShrink: 0 }}>
+                              同じ書類 #{firstThumbIdx + 1}
+                            </span>
+                          )}
+                          <div style={{ fontSize: 13, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {item.fileName}
+                          </div>
                         </div>
                         <button
                           type="button"

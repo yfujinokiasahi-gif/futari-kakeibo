@@ -380,3 +380,91 @@ describe('utility inspection slip OCR (東北電力・ガス・水道)', () => {
   });
 });
 
+describe('multi-month utility history table OCR / PDF parser', () => {
+  it('parses a 12-month synthetic 東北電力 ご使用実績 table, ignores 消費税等（再）, and infers paid vs scheduled', () => {
+    const syntheticTable = [
+      '■ 電気ご使用実績 東北電力株式会社',
+      '作成日： 2026年12月14日',
+      '■ご使用実績一覧',
+      'ご使用月 ご使用電力量 電気料金 消費税等（再） 入金日',
+      '2025年12月 185kWh 6,200円 563円 2025年12月24日',
+      '2026年01月 240kWh 8,100円 736円 2026年01月26日',
+      '2026年02月 230kWh 7,750円 704円 2026年02月25日',
+      '2026年03月 215kWh 7,200円 654円 2026年03月25日',
+      '2026年04月 205kWh 6,900円 627円 2026年04月24日',
+      '2026年05月 190kWh 6,400円 581円 2026年05月27日',
+      '2026年06月 160kWh 5,500円 500円 2026年06月24日',
+      '2026年07月 180kWh 6,050円 550円 2026年07月27日',
+      '2026年08月 210kWh 7,100円 645円 2026年08月26日',
+      '2026年09月 175kWh 5,900円 536円 2026年09月28日',
+      '2026年10月 170kWh 5,750円 522円 2026年10月26日',
+      '2026年11月 225kWh 7,600円 690円 -',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(syntheticTable, accounts, 'husband', new Date('2026-12-14'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.batchItems).toHaveLength(12);
+    // Sorted newest-first
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'electricity',
+      providerName: '東北電力',
+      billingMonth: '2026-11',
+      amount: 7600,
+      usageValue: 225,
+      usageUnit: 'kWh',
+      utilityStatus: 'scheduled',
+      dueDate: undefined,
+    });
+    expect(res.batchItems?.[11]).toMatchObject({
+      billingMonth: '2025-12',
+      amount: 6200,
+      usageValue: 185,
+      utilityStatus: 'paid',
+      dueDate: '2025-12-24',
+    });
+    // Ensure all 11 older months are paid and never sum tax column
+    expect(res.batchItems?.filter((i) => i.utilityStatus === 'paid')).toHaveLength(11);
+    expect(res.batchItems?.filter((i) => i.utilityStatus === 'scheduled')).toHaveLength(1);
+    // Creation date 2026-12-14 is NOT misparsed as a 2026-12 billing row
+    expect(res.batchItems?.some((i) => i.billingMonth === '2026-12')).toBe(false);
+  });
+
+  it('handles Tesseract-spaced multi-month table rows', () => {
+    const raw = [
+      '東 北 電 力 電 気 ご 使 用 実 績',
+      '2026年09月 188kWh 6,150円 559円 2026年09月25日',
+      '2026年10月 196kWh 6,420円 583円 2026年10月26日',
+      '2026年11月 240kWh 7,950円 722円 -',
+    ].join('\n');
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-14'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.batchItems).toHaveLength(3);
+    expect(res.batchItems?.[0]).toMatchObject({
+      billingMonth: '2026-11',
+      amount: 7950,
+      utilityStatus: 'scheduled',
+    });
+    expect(res.batchItems?.[2]).toMatchObject({
+      billingMonth: '2026-09',
+      amount: 6150,
+      utilityStatus: 'paid',
+      dueDate: '2026-09-25',
+    });
+  });
+
+  it('does not trigger multi-month table mode on a single-month 東北電力 slip', () => {
+    const singleRaw = [
+      '東北電力 よりそうeねっと',
+      '2026年12月分 電気料金のお知らせ',
+      'ご請求予定金額 11,800円',
+      '使用電力量 320 kWh',
+      '引落予定日：2026年12月26日',
+    ].join('\n');
+    const res = parseOcrTextToBankData(singleRaw, accounts, 'husband', new Date('2026-12-05'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.batchItems).toHaveLength(1);
+    expect(res.batchItems?.[0].billingMonth).toBe('2026-12');
+    expect(res.batchItems?.[0].utilityStatus).toBeUndefined();
+  });
+});
+

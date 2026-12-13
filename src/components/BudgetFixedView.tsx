@@ -156,7 +156,7 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
   );
 
   const utilitySeries = useMemo(
-    () => buildUtilityMonthlySeries(state.utilityBills ?? [], 12, utilityChartMode),
+    () => buildUtilityMonthlySeries(state.utilityBills ?? [], 13, utilityChartMode),
     [state.utilityBills, utilityChartMode],
   );
 
@@ -359,7 +359,7 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
               onClick={onOpenScreenshot}
             >
               <Camera size={14} />
-              検針票・スクショ読取
+              検針票・PDF・スクショ読取
             </button>
             <button
               type="button"
@@ -591,7 +591,7 @@ export const BudgetFixedView: React.FC<BudgetFixedViewProps> = ({
           }}
         >
           <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink-heading)' }}>
-            電気・ガス・水道の1年推移
+            電気・ガス・水道の推移（直近13ヶ月）
           </span>
           <div className="filter-tabs" role="tablist" aria-label="光熱費グラフ表示切替">
             <button

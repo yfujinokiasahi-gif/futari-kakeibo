@@ -431,9 +431,62 @@ export async function analyzeScreenshot(
     onProgress?: (pct: number, statusText: string) => void;
   },
 ): Promise<{ prepared: PreparedScreenshot; result: ScreenshotAnalysisResult }> {
+  const investments = options?.investments ?? [];
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+
+  if (isPdf) {
+    try {
+      options?.onProgress?.(20, 'PDFから文字を読み取り中…');
+      const { extractPdfContent } = await import('./pdfExtractor');
+      const pdf = await extractPdfContent(file);
+
+      if (pdf.text.trim().length >= 20) {
+        options?.onProgress?.(70, '明細データを解析中…');
+        const parsed = parseOcrTextToBankData(
+          pdf.text,
+          accounts,
+          activeOwner,
+          new Date(),
+          investments,
+        );
+        if ((parsed.batchItems && parsed.batchItems.length > 0) || parsed.amount !== null) {
+          options?.onProgress?.(100, 'PDF解析完了');
+          return {
+            prepared: {
+              dataUrl: pdf.previewDataUrl,
+              base64: pdf.base64 ?? '',
+              mimeType: pdf.mimeType ?? 'image/jpeg',
+            },
+            result: {
+              ...parsed,
+              summary: `PDF読取: ${parsed.summary}`,
+            },
+          };
+        }
+      }
+
+      if (pdf.base64) {
+        const preparedFromPdf: PreparedScreenshot = {
+          dataUrl: pdf.previewDataUrl,
+          base64: pdf.base64,
+          mimeType: pdf.mimeType ?? 'image/jpeg',
+        };
+        const ocrResult = await analyzeWithBrowserOcr(
+          preparedFromPdf,
+          accounts,
+          investments,
+          activeOwner,
+          options?.onProgress,
+        );
+        return { prepared: preparedFromPdf, result: ocrResult };
+      }
+    } catch {
+      // Fall through cleanly if PDF library fails in constrained environment
+    }
+  }
+
   options?.onProgress?.(5, '画像を最適化中…');
   const prepared = await compressScreenshotFile(file);
-  const investments = options?.investments ?? [];
 
   const clientKey =
     options?.geminiApiKey?.trim() ||
@@ -486,6 +539,7 @@ export type SamplePresetId =
   | 'moneytree_list'
   | 'sbi_portfolio'
   | 'tohoku_electric'
+  | 'tohoku_jisseki_12m'
   | 'gas_slip'
   | 'water_slip';
 
@@ -610,6 +664,21 @@ const SAMPLE_SPECS: Record<SamplePresetId, SamplePresetSpec> = {
     label: 'ご請求予定金額',
     amountText: '11,800円',
     extraLines: ['東北電力 従量電灯B', '使用電力量 320 kWh', '引落予定日：2026年12月26日'],
+  },
+  tohoku_jisseki_12m: {
+    id: 'tohoku_jisseki_12m',
+    fileName: 'sample-tohoku-jisseki.png',
+    headerBg: '#1B3B36',
+    brandTitle: '東北電力 電気ご使用実績（一覧）',
+    subTitle: 'ご使用実績一覧（サンプル複数月）',
+    label: 'ご使用月 ご使用電力量 電気料金 入金日',
+    amountText: '4ヶ月分一括',
+    extraLines: [
+      '2026年08月 205kWh 6,800円 618円 2026年08月25日',
+      '2026年09月 188kWh 6,150円 559円 2026年09月25日',
+      '2026年10月 196kWh 6,420円 583円 2026年10月26日',
+      '2026年11月 240kWh 7,950円 722円 -',
+    ],
   },
   gas_slip: {
     id: 'gas_slip',

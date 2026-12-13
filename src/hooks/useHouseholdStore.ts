@@ -585,6 +585,7 @@ export function useHouseholdStore() {
         const nextInvSnapshots = [...(prev.investmentSnapshots ?? [])];
         let nextUtilityBills = [...(prev.utilityBills ?? [])];
         let nextTransactions = [...prev.transactions];
+        const nextDeletedIds: Record<string, string> = { ...(prev.deletedIds ?? {}) };
 
         for (const item of items) {
           const cleanAmount = Math.max(0, Math.round(item.amount));
@@ -616,6 +617,8 @@ export function useHouseholdStore() {
             );
             nextUtilityBills = res.utilityBills;
             nextTransactions = res.transactions;
+            delete nextDeletedIds[res.billId];
+            delete nextDeletedIds[`tx-${res.billId}`];
           } else if (item.recordType === 'investment_value') {
             let targetInvId = item.investmentId;
             let idx = targetInvId
@@ -738,6 +741,7 @@ export function useHouseholdStore() {
           investmentSnapshots: nextInvSnapshots,
           utilityBills: nextUtilityBills,
           transactions: nextTransactions,
+          deletedIds: nextDeletedIds,
         };
       });
 
@@ -1107,10 +1111,14 @@ export function useHouseholdStore() {
           recordedBy,
           nowIso,
         );
+        const nextDeletedIds: Record<string, string> = { ...(prev.deletedIds ?? {}) };
+        delete nextDeletedIds[res.billId];
+        delete nextDeletedIds[`tx-${res.billId}`];
         return {
           ...prev,
           utilityBills: res.utilityBills,
           transactions: res.transactions,
+          deletedIds: nextDeletedIds,
         };
       });
       showToast(`${UTILITY_META[input.kind].shortLabel}の請求を登録しました`);
