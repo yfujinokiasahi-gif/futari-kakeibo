@@ -283,7 +283,8 @@ function extractLinePositiveAmount(line: string): number | null {
     .replace(/[（(][0-9A-Za-z]{4,6}[）)]/g, ' ')
     .replace(/\d{4}[/-]\d{1,2}[/-]\d{1,2}/g, ' ')
     .replace(/\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/g, ' ')
-    .replace(/,\s+(?=\d{3})/g, ',');
+    .replace(/,\s+(?=\d{3})/g, ',')
+    .replace(/(\d{1,3})\.(\d{3})(?!\d)/g, '$1,$2');
 
   const pattern = /(?:([+\-＋−▲△])\s*)?(?:¥|\\)?\s*(\d{1,3}(?:,\d{3})+|\d{3,8})\s*(円|株|口|pt|ポイント|%|％)?/gi;
   let match: RegExpExecArray | null;
@@ -565,6 +566,33 @@ export function parseMultiEntryOcrText(
           confidence: 'low',
           note: '口座を手動で選択してください',
         });
+      }
+    }
+  }
+
+  // Moneytree カテゴリ画面で「クレジットカード」の見出しだけOCRで欠落した場合、
+  // マイナス記号付きの金額行（例: -¥128,400 / -\128,400）をカード請求合計として補完する
+  if ((seen.has('cat:銀行口座') || seen.has('cat:証券')) && !seen.has('cat:クレジットカード')) {
+    for (const rawLine of rawLines) {
+      if (/(?:^|\s)[-−]\s*(?:¥|\\)\s*\d/.test(rawLine)) {
+        const negAmt = extractLinePositiveAmount(rawLine);
+        if (negAmt !== null) {
+          seen.add('cat:クレジットカード');
+          const bankIdx = items.findIndex((it) => it.label === 'Moneytree 銀行口座合計');
+          const cardItem: BatchDetectedItem = {
+            recordType: 'card_bill',
+            label: 'Moneytree クレジットカード合計',
+            amount: negAmt,
+            confidence: 'medium',
+            note: 'カテゴリ合計です。反映先のカードを選んでください',
+          };
+          if (bankIdx >= 0) {
+            items.splice(bankIdx + 1, 0, cardItem);
+          } else {
+            items.push(cardItem);
+          }
+          break;
+        }
       }
     }
   }

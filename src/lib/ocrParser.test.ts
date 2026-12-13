@@ -203,4 +203,26 @@ describe('Moneytree category screen with noisy OCR', () => {
       ['investment_value', 2468101],
     ]);
   });
+
+  it('infers credit card row from negative currency line when card header is missed, even with empty investments', () => {
+    const raw = [
+      '全 資産',
+      '\\1,950,000',
+      '銀行 口座',
+      '\\412.345 マ て',
+      '-\\128,400 ご',
+      '電子 マネ ー',
+      '\\O マ て',
+      '証券',
+      '\\1,666,055 ご',
+      'その 他',
+    ].join('\n');
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-05'), []);
+    expect(res.batchItems?.map((b) => [b.recordType, b.amount])).toEqual([
+      ['bank_balance', 412345],
+      ['card_bill', 128400],
+      ['investment_value', 1666055],
+    ]);
+  });
 });
+

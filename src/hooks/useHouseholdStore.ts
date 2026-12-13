@@ -45,6 +45,8 @@ export interface BatchScreenshotInputItem {
   recordType: 'bank_balance' | 'card_bill' | 'investment_value';
   accountId?: string;
   investmentId?: string;
+  newInvestmentName?: string;
+  newInvestmentCategory?: InvestmentCategory;
   amount: number;
   source: InputSource;
   dueDate?: string;
@@ -467,26 +469,64 @@ export function useHouseholdStore() {
 
         for (const item of items) {
           const cleanAmount = Math.max(0, Math.round(item.amount));
-          if (item.recordType === 'investment_value' && item.investmentId) {
-            const idx = nextInvestments.findIndex((inv) => inv.id === item.investmentId);
+          if (item.recordType === 'investment_value') {
+            let targetInvId = item.investmentId;
+            let idx = targetInvId
+              ? nextInvestments.findIndex((inv) => inv.id === targetInvId)
+              : -1;
+
             if (idx >= 0) {
               nextInvestments[idx] = {
                 ...nextInvestments[idx],
                 currentValue: cleanAmount,
                 updatedAt: nowIso,
               };
+            } else {
+              const createdName = item.newInvestmentName?.trim() || 'SBI証券（証券合計）';
+              // Reuse newly created asset in the same batch if name matches, otherwise create new
+              const existingSameName = nextInvestments.find(
+                (inv) => inv.isActive && inv.name === createdName,
+              );
+              if (existingSameName) {
+                targetInvId = existingSameName.id;
+                idx = nextInvestments.findIndex((inv) => inv.id === targetInvId);
+                nextInvestments[idx] = {
+                  ...nextInvestments[idx],
+                  currentValue: cleanAmount,
+                  updatedAt: nowIso,
+                };
+              } else {
+                const newInv: InvestmentAsset = {
+                  id: makeId('inv'),
+                  category: item.newInvestmentCategory ?? 'nisa',
+                  name: createdName,
+                  owner: recordedBy,
+                  broker: 'SBI証券',
+                  currentValue: cleanAmount,
+                  costBasis: cleanAmount,
+                  isActive: true,
+                  note: item.note ?? 'スクショ一括取込より自動作成',
+                  updatedAt: nowIso,
+                };
+                nextInvestments.push(newInv);
+                targetInvId = newInv.id;
+                idx = nextInvestments.length - 1;
+              }
             }
-            nextInvSnapshots.push({
-              id: makeId('isnap'),
-              investmentId: item.investmentId,
-              value: cleanAmount,
-              costBasis: idx >= 0 ? nextInvestments[idx].costBasis : undefined,
-              recordedAt: nowIso,
-              recordedBy,
-              source: item.source,
-              note: item.note ?? '一括読取より評価額を更新',
-              updatedAt: nowIso,
-            });
+
+            if (targetInvId) {
+              nextInvSnapshots.push({
+                id: makeId('isnap'),
+                investmentId: targetInvId,
+                value: cleanAmount,
+                costBasis: idx >= 0 ? nextInvestments[idx].costBasis : undefined,
+                recordedAt: nowIso,
+                recordedBy,
+                source: item.source,
+                note: item.note ?? '一括読取より評価額を更新',
+                updatedAt: nowIso,
+              });
+            }
           } else if (item.recordType === 'bank_balance' && item.accountId) {
             nextSnapshots.push({
               id: makeId('snap'),

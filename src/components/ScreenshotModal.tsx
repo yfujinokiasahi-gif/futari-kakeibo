@@ -4,6 +4,7 @@ import {
   Check,
   ImagePlus,
   Mail,
+  Plus,
   Sparkles,
   Trash2,
   Upload,
@@ -27,6 +28,8 @@ import {
   ScreenshotAnalysisResult,
 } from '../types/kakeibo';
 
+const NEW_INVESTMENT_VALUE = '__new__';
+
 interface ScreenshotQueueItem {
   id: string;
   fileName: string;
@@ -38,6 +41,7 @@ interface ScreenshotQueueItem {
   recordType: 'bank_balance' | 'card_bill' | 'investment_value';
   accountId: string;
   investmentId: string;
+  newInvestmentName: string;
   amountStr: string;
   dueDate: string;
   noteOverride?: string;
@@ -221,7 +225,8 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         analysis: null,
         recordType: initialAccount?.type === 'credit_card' ? 'card_bill' : 'bank_balance',
         accountId: initialAccount?.id ?? '',
-        investmentId: activeInvestments[0]?.id ?? '',
+        investmentId: activeInvestments[0]?.id ?? NEW_INVESTMENT_VALUE,
+        newInvestmentName: 'SBI証券（証券合計）',
         amountStr: '',
         dueDate: defaultDueDateForAccount(initialAccount),
       };
@@ -269,7 +274,15 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
 
       if (finalResult.batchItems && finalResult.batchItems.length >= 2) {
         const expandedRows: ScreenshotQueueItem[] = finalResult.batchItems.map((b, idx) => {
-          const itemAccId = b.accountId || initialAccount?.id || activeAccounts[0]?.id || '';
+          const itemAccId =
+            b.recordType === 'investment_value'
+              ? initialAccount?.id || activeAccounts[0]?.id || ''
+              : b.accountId ||
+                pickMatchingAccountId(
+                  b.recordType,
+                  initialAccount?.id || activeAccounts[0]?.id || '',
+                  accounts,
+                );
           const itemAcc = accounts.find((a) => a.id === itemAccId);
           return {
             id: `${id}-${idx}`,
@@ -286,7 +299,11 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
             },
             recordType: b.recordType,
             accountId: itemAccId,
-            investmentId: b.investmentId || activeInvestments[0]?.id || '',
+            investmentId: b.investmentId || activeInvestments[0]?.id || NEW_INVESTMENT_VALUE,
+            newInvestmentName:
+              b.label && !/^Moneytree\s*証券合計$/.test(b.label)
+                ? b.label
+                : 'SBI証券（証券合計）',
             amountStr: String(b.amount),
             dueDate: b.dueDate || defaultDueDateForAccount(itemAcc),
             noteOverride: b.note,
@@ -312,7 +329,12 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                   progressText: '解析完了',
                   analysis: finalResult,
                   recordType: 'investment_value',
-                  investmentId: singleInv.investmentId || activeInvestments[0]?.id || '',
+                  investmentId:
+                    singleInv.investmentId || activeInvestments[0]?.id || NEW_INVESTMENT_VALUE,
+                  newInvestmentName:
+                    singleInv.label && !/^Moneytree\s*証券合計$/.test(singleInv.label)
+                      ? singleInv.label
+                      : 'SBI証券（証券合計）',
                   amountStr: String(singleInv.amount),
                   noteOverride: singleInv.note,
                 }
@@ -359,6 +381,65 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
     setQueue((prev) => prev.map((q) => (q.id === id ? { ...q, ...patch } : q)));
   };
 
+  const addRowFromSameScreenshot = (sourceItem: ScreenshotQueueItem) => {
+    setQueue((prev) => {
+      const sameImageRows = prev.filter((q) => q.previewUrl === sourceItem.previewUrl);
+      const usedAccountIds = new Set(sameImageRows.map((q) => q.accountId));
+      const hasCard = sameImageRows.some((q) => q.recordType === 'card_bill');
+      const hasInv = sameImageRows.some((q) => q.recordType === 'investment_value');
+
+      let nextRecordType: ScreenshotQueueItem['recordType'] = 'bank_balance';
+      let nextAccountId =
+        activeAccounts.find((a) => a.type === 'bank' && !usedAccountIds.has(a.id))?.id ??
+        activeAccounts.find((a) => a.type === 'bank')?.id ??
+        sourceItem.accountId;
+
+      if (!hasCard && cardAccounts.length > 0 && sameImageRows.length === 1) {
+        nextRecordType = 'card_bill';
+        nextAccountId = cardAccounts[0].id;
+      } else if (!hasInv && sameImageRows.length >= 2) {
+        nextRecordType = 'investment_value';
+      } else if (
+        !activeAccounts.some((a) => a.type === 'bank' && !usedAccountIds.has(a.id)) &&
+        !hasCard &&
+        cardAccounts.length > 0
+      ) {
+        nextRecordType = 'card_bill';
+        nextAccountId = cardAccounts[0].id;
+      }
+
+      const nextAcc = accounts.find((a) => a.id === nextAccountId);
+      const baseName = sourceItem.fileName.split(' — ')[0];
+      const newRow: ScreenshotQueueItem = {
+        id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fileName: `${baseName} — 追加項目 #${sameImageRows.length + 1}`,
+        previewUrl: sourceItem.previewUrl,
+        status: 'ready',
+        progressPct: 100,
+        progressText: '追加項目',
+        analysis: sourceItem.analysis
+          ? {
+              ...sourceItem.analysis,
+              amount: null,
+              summary: '同じスクショから追加（金額・口座を選択してください）',
+            }
+          : null,
+        recordType: nextRecordType,
+        accountId: nextAccountId,
+        investmentId: activeInvestments[0]?.id ?? NEW_INVESTMENT_VALUE,
+        newInvestmentName: 'SBI証券（証券合計）',
+        amountStr: '',
+        dueDate: defaultDueDateForAccount(nextAcc),
+      };
+
+      const idx = prev.findIndex((q) => q.id === sourceItem.id);
+      if (idx < 0) return [...prev, newRow];
+      const copy = [...prev];
+      copy.splice(idx + 1, 0, newRow);
+      return copy;
+    });
+  };
+
   const removeItem = (id: string) => {
     setQueue((prev) => {
       const target = prev.find((q) => q.id === id);
@@ -383,9 +464,13 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
 
     if (item.recordType === 'investment_value') {
       if (!item.investmentId) return null;
+      const isNew = item.investmentId === NEW_INVESTMENT_VALUE;
       return {
         recordType: 'investment_value',
-        investmentId: item.investmentId,
+        investmentId: isNew ? undefined : item.investmentId,
+        newInvestmentName: isNew
+          ? item.newInvestmentName.trim() || 'SBI証券（証券合計）'
+          : undefined,
         amount: cleanAmount,
         source,
         note: item.noteOverride ?? `${item.fileName} より反映`,
@@ -980,28 +1065,29 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                             >
                               クレカ請求額として記録
                             </button>
-                            {activeInvestments.length > 0 && (
-                              <button
-                                type="button"
-                                className={`filter-tab ${
-                                  item.recordType === 'investment_value' ? 'active' : ''
-                                }`}
-                                onClick={() =>
-                                  updateItem(item.id, {
-                                    recordType: 'investment_value',
-                                    investmentId: item.investmentId || activeInvestments[0].id,
-                                  })
-                                }
-                              >
-                                SBI投資評価額として記録
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className={`filter-tab ${
+                                item.recordType === 'investment_value' ? 'active' : ''
+                              }`}
+                              onClick={() =>
+                                updateItem(item.id, {
+                                  recordType: 'investment_value',
+                                  investmentId:
+                                    item.investmentId ||
+                                    activeInvestments[0]?.id ||
+                                    NEW_INVESTMENT_VALUE,
+                                })
+                              }
+                            >
+                              証券・投資として記録
+                            </button>
                           </div>
 
                           <div className="form-grid form-grid-2">
                             {item.recordType === 'investment_value' ? (
                               <div className="field">
-                                <label className="field-label">対象のSBI銘柄・積立</label>
+                                <label className="field-label">対象の証券・積立資産</label>
                                 <select
                                   className="select"
                                   value={item.investmentId}
@@ -1020,7 +1106,22 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                                       ）
                                     </option>
                                   ))}
+                                  <option value={NEW_INVESTMENT_VALUE}>
+                                    ＋ 新規作成して登録（{item.newInvestmentName || 'SBI証券（証券合計）'}）
+                                  </option>
                                 </select>
+                                {item.investmentId === NEW_INVESTMENT_VALUE && (
+                                  <input
+                                    type="text"
+                                    className="input"
+                                    style={{ marginTop: 6 }}
+                                    placeholder="資産名（例: SBI証券（証券合計））"
+                                    value={item.newInvestmentName}
+                                    onChange={(e) =>
+                                      updateItem(item.id, { newInvestmentName: e.target.value })
+                                    }
+                                  />
+                                )}
                               </div>
                             ) : (
                               <div className="field">
@@ -1138,7 +1239,23 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                             </div>
                           )}
 
-                          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm add-row-from-screenshot-btn"
+                              onClick={() => addRowFromSameScreenshot(item)}
+                            >
+                              <Plus size={14} />
+                              このスクショから項目を追加
+                            </button>
                             <button
                               type="button"
                               className="btn btn-primary btn-sm"

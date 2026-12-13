@@ -12,6 +12,81 @@ export interface PreparedScreenshot {
   dataUrl: string;
   base64: string;
   mimeType: string;
+  ocrDataUrl?: string;
+}
+
+/**
+ * Moneytree などの「有彩色・暗色背景＋白文字」スクリーンショットは、
+ * 通常のグレースケールOCRだと文字のコントラストが低く誤読しやすい。
+ * 画像中央に有彩色・暗色背景が多い場合だけ、白〜薄白の文字を黒、背景を白に
+ * 変換した OCR 専用キャンバスを生成する（通常の白背景スクショには触れない）。
+ */
+function buildLightTextOcrDataUrl(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+): string | undefined {
+  try {
+    const imgData = ctx.getImageData(0, 0, width, height);
+    const data = imgData.data;
+
+    // Sample interior area (10%..85% vertically, 5%..95% horizontally) to detect colored/dark bg
+    let sampleCount = 0;
+    let nonWhiteBgCount = 0;
+    const yStart = Math.floor(height * 0.1);
+    const yEnd = Math.floor(height * 0.85);
+    const xStart = Math.floor(width * 0.05);
+    const xEnd = Math.floor(width * 0.95);
+    const step = Math.max(2, Math.floor(Math.min(width, height) / 120));
+
+    for (let y = yStart; y < yEnd; y += step) {
+      for (let x = xStart; x < xEnd; x += step) {
+        const idx = (y * width + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const minC = Math.min(r, g, b);
+        const maxC = Math.max(r, g, b);
+        sampleCount += 1;
+        // Colored background (e.g. orange/blue/green) or dark mode background
+        if (minC < 150 && (maxC - minC > 45 || maxC < 110)) {
+          nonWhiteBgCount += 1;
+        }
+      }
+    }
+
+    if (sampleCount === 0 || nonWhiteBgCount / sampleCount < 0.35) {
+      return undefined;
+    }
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = width;
+    outCanvas.height = height;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) return undefined;
+
+    const outData = outCtx.createImageData(width, height);
+    const dst = outData.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const m = Math.min(data[i], data[i + 1], data[i + 2]);
+      let v: number;
+      if (m <= 105) {
+        v = 255;
+      } else if (m >= 210) {
+        v = 0;
+      } else {
+        v = Math.round((255 * (210 - m)) / (210 - 105));
+      }
+      dst[i] = v;
+      dst[i + 1] = v;
+      dst[i + 2] = v;
+      dst[i + 3] = 255;
+    }
+    outCtx.putImageData(outData, 0, 0);
+    return outCanvas.toDataURL('image/png');
+  } catch {
+    return undefined;
+  }
 }
 
 export async function compressScreenshotFile(file: File): Promise<PreparedScreenshot> {
@@ -50,10 +125,11 @@ export async function compressScreenshotFile(file: File): Promise<PreparedScreen
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
+        const ocrDataUrl = buildLightTextOcrDataUrl(ctx, width, height);
         const outMime = 'image/jpeg';
         const dataUrl = canvas.toDataURL(outMime, 0.88);
         const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-        resolve({ dataUrl, base64, mimeType: outMime });
+        resolve({ dataUrl, base64, mimeType: outMime, ocrDataUrl });
       };
       img.src = originalDataUrl;
     };
@@ -271,7 +347,8 @@ async function analyzeWithBrowserOcr(
     onProgress?.(10, 'OCRエンジンを読み込み中…');
     const Tesseract = await import('tesseract.js');
 
-    const recognizePromise = Tesseract.recognize(prepared.dataUrl, 'jpn+eng', {
+    const ocrSourceUrl = prepared.ocrDataUrl || prepared.dataUrl;
+    const recognizePromise = Tesseract.recognize(ocrSourceUrl, 'jpn+eng', {
       logger: (m: { status?: string; progress?: number }) => {
         if (typeof m.progress === 'number') {
           const pct = Math.min(95, Math.max(15, Math.round(15 + m.progress * 80)));
