@@ -1272,6 +1272,152 @@ export function parseUtilityHistoryTableText(
   };
 }
 
+/**
+ * 東北電力「よりそうeねっと」の「過去のご使用実績」のような横並び表（1月〜6月 / 7月〜12月）を解析する
+ */
+export function parseHorizontalUtilityGridText(
+  normalizedText: string,
+  referenceDate = new Date(),
+): {
+  items: BatchDetectedItem[];
+  providerLabel: string;
+  summary: string;
+} | null {
+  if (/moneytree|口座一覧|保有資産一覧|全資産|◆明細/i.test(normalizedText)) {
+    return null;
+  }
+
+  const isWater = /水道|ご使用水量|使用水量/.test(normalizedText);
+  const isGas = /ガス/.test(normalizedText);
+  const kind: UtilityKind = isWater ? 'water' : isGas ? 'gas' : 'electricity';
+  const usageUnit: 'kWh' | 'm3' = kind === 'electricity' ? 'kWh' : 'm3';
+  let providerName =
+    kind === 'electricity' ? '東北電力' : kind === 'gas' ? 'ガス' : '水道局';
+  if (kind === 'electricity' && /電力/.test(normalizedText) && !/東北電力|よりそう|tohoku-epco/i.test(normalizedText)) {
+    const pm = normalizedText.match(/([^\s　]+電力)/);
+    if (pm) providerName = pm[1].slice(0, 20);
+  }
+
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const parseMonthHeader = (line: string): number[] | null => {
+    const tokens = Array.from(line.matchAll(/(?:(\d{1,2})|([@＠○〇a-zA-Z]))\s*月/g));
+    if (tokens.length < 4 || tokens.length > 12) return null;
+
+    const rawMonths: Array<number | null> = tokens.map((m) => {
+      if (!m[1]) return null;
+      const n = Number(m[1]);
+      return n >= 1 && n <= 12 ? n : null;
+    });
+
+    const validCount = rawMonths.filter((m) => m !== null).length;
+    if (validCount < 3) return null;
+
+    // Repair single garbled or duplicate month in ascending sequence (e.g. [1,2,3,4,5,5] or [1,2,3,4,5,null] -> 6)
+    const repaired = [...rawMonths];
+    for (let i = 0; i < repaired.length; i += 1) {
+      const prev = i > 0 ? repaired[i - 1] : null;
+      const next = i + 1 < repaired.length ? repaired[i + 1] : null;
+      const cur = repaired[i];
+      if (cur === null) {
+        if (prev !== null && prev < 12) repaired[i] = prev + 1;
+        else if (next !== null && next > 1) repaired[i] = next - 1;
+      } else if (prev !== null && cur === prev && prev < 12) {
+        repaired[i] = prev + 1;
+      }
+    }
+
+    if (repaired.some((m) => m === null || m < 1 || m > 12)) return null;
+    return repaired as number[];
+  };
+
+  const headers: Array<{ lineIdx: number; months: number[] }> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const parsed = parseMonthHeader(lines[i]);
+    if (parsed) {
+      headers.push({ lineIdx: i, months: parsed });
+    }
+  }
+
+  if (headers.length === 0) return null;
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const refY = referenceDate.getFullYear();
+  const refM = referenceDate.getMonth() + 1;
+  const currentMonth = `${refY}-${pad2(refM)}`;
+  const byMonth = new Map<string, BatchDetectedItem>();
+
+  for (let h = 0; h < headers.length; h += 1) {
+    const startIdx = headers[h].lineIdx + 1;
+    const endIdx = h + 1 < headers.length ? headers[h + 1].lineIdx : lines.length;
+    const months = headers[h].months;
+
+    let amountNums: number[] | null = null;
+    let usageNums: number[] | null = null;
+
+    for (let i = startIdx; i < Math.min(endIdx, startIdx + 7); i += 1) {
+      const cleaned = lines[i].replace(/(\d{1,3})\.(\d{3})(?=\s|$|円)/g, '$1,$2');
+      const matches = Array.from(cleaned.matchAll(/\b(\d{1,3}(?:,\d{3})+|\d{2,5})\b/g));
+      if (matches.length < 4) continue;
+
+      const nums = matches.map((m) => Number(m[1].replace(/,/g, '')));
+      const commaCount = matches.filter((m) => m[1].includes(',')).length;
+      const largeCount = nums.filter((n) => n >= 1000).length;
+
+      if ((commaCount >= 3 || largeCount >= 3) && nums.length >= months.length) {
+        amountNums = nums.slice(-months.length);
+      } else if (!amountNums && nums.length === months.length && nums.every((n) => n < 2000)) {
+        usageNums = nums;
+      }
+    }
+
+    if (!amountNums) continue;
+
+    for (let k = 0; k < months.length; k += 1) {
+      const m = months[k];
+      const amount = Math.round(amountNums[k]);
+      if (!Number.isFinite(amount) || amount < 100) continue;
+      const y = m <= refM ? refY : refY - 1;
+      const billingMonth = `${y}-${pad2(m)}`;
+      const usageValue = usageNums ? usageNums[k] : undefined;
+      const utilityStatus: 'paid' | 'scheduled' =
+        billingMonth < currentMonth ? 'paid' : 'scheduled';
+      const usageLabel = usageValue !== undefined ? ` (${usageValue}${usageUnit})` : '';
+
+      byMonth.set(billingMonth, {
+        recordType: 'utility_bill',
+        utilityKind: kind,
+        providerName,
+        coveredMonths: kind === 'water' ? 2 : 1,
+        usageValue,
+        usageUnit,
+        utilityStatus,
+        label: `${providerName} ${billingMonth}（${m}月分）`,
+        amount,
+        billingMonth,
+        confidence: 'high',
+        note: `過去のご使用実績表より取込${usageLabel}`,
+      });
+    }
+  }
+
+  const items = Array.from(byMonth.values()).sort((a, b) =>
+    (b.billingMonth ?? '').localeCompare(a.billingMonth ?? ''),
+  );
+  if (items.length < 4) return null;
+
+  const latest = items[0];
+  const oldest = items[items.length - 1];
+  return {
+    items,
+    providerLabel: `${providerName} ご使用実績表`,
+    summary: `${providerName} ${items.length}ヶ月分（${oldest.billingMonth}〜${latest.billingMonth}）を一括検出しました`,
+  };
+}
+
 export function parseOcrTextToBankData(
   rawText: string,
   accounts: Account[],
@@ -1302,6 +1448,29 @@ export function parseOcrTextToBankData(
       confidence: 'high',
       rawText,
       summary: historyTable.summary,
+    };
+  }
+
+  // 0.5 Check 2x6 horizontal utility grid tables (e.g. よりそうeねっと「過去のご使用実績」スクショ)
+  const horizontalGrid = parseHorizontalUtilityGridText(normalized, referenceDate);
+  if (horizontalGrid) {
+    const first = horizontalGrid.items[0];
+    return {
+      engine: 'ocr',
+      recordType: 'utility_bill',
+      detectedPreset: 'other',
+      suggestedAccountId: '',
+      amount: first.amount,
+      candidates: horizontalGrid.items.slice(0, 6).map((item) => ({
+        amount: item.amount,
+        label: item.label,
+        score: 12,
+      })),
+      batchItems: horizontalGrid.items,
+      billingMonth: first.billingMonth,
+      confidence: 'high',
+      rawText,
+      summary: horizontalGrid.summary,
     };
   }
 

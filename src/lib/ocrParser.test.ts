@@ -466,5 +466,58 @@ describe('multi-month utility history table OCR / PDF parser', () => {
     expect(res.batchItems?.[0].billingMonth).toBe('2026-12');
     expect(res.batchItems?.[0].utilityStatus).toBeUndefined();
   });
+
+  it('parses 2x6 horizontal 12-month utility grid (よりそうeねっと 過去のご使用実績) with synthetic figures', () => {
+    const gridOcr = [
+      'よ り そ う e ね っ と 東 北 電 力',
+      '過去のご使用実績',
+      '月 1 月 2 月 3 月 4 月 5 月 6 月',
+      'ご使用量 (kWh) 210 205 198 185 170 155',
+      'ご請求金額 (円) 7.100 6.900 6.650 6.200 5.750 5.200',
+      '月 7 月 8 月 9 月 10 月 11 月 12 月',
+      'ご使用量 (kWh) 180 195 172 165 215 260',
+      'ご請求金額 (円) 6.050 6.550 5.800 5.550 7.250 8.800',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(gridOcr, accounts, 'husband', new Date('2026-12-15'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.batchItems).toHaveLength(12);
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'electricity',
+      providerName: '東北電力',
+      billingMonth: '2026-12',
+      amount: 8800,
+      usageValue: 260,
+      usageUnit: 'kWh',
+      utilityStatus: 'scheduled',
+    });
+    expect(res.batchItems?.[11]).toMatchObject({
+      billingMonth: '2026-01',
+      amount: 7100,
+      usageValue: 210,
+      utilityStatus: 'paid',
+    });
+    expect(res.batchItems?.filter((i) => i.utilityStatus === 'paid')).toHaveLength(11);
+  });
+
+  it('parses cropped 2x6 horizontal grid even when 6月 header is garbled by OCR', () => {
+    const croppedOcr = [
+      '月 1 月 2 月 3 月 4 月 5 月 @ 月',
+      'Wa 210 205 198 185 170 155',
+      '7.100 6.900 6.650 6.200 5.750 5.200',
+      '月 7 月 8 月 9 月 10 月 11 月 12 月',
+      'Wa 180 195 172 165 215 260',
+      '6.050 6.550 5.800 5.550 7.250 8.800',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(croppedOcr, accounts, 'husband', new Date('2026-12-15'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.batchItems).toHaveLength(12);
+    expect(res.batchItems?.find((i) => i.billingMonth === '2026-06')).toMatchObject({
+      amount: 5200,
+      usageValue: 155,
+      utilityStatus: 'paid',
+    });
+  });
 });
 

@@ -89,6 +89,81 @@ function buildLightTextOcrDataUrl(
   }
 }
 
+/**
+ * 東北電力「よりそうeねっと」の「過去のご使用実績」のような、
+ * 白背景＋オレンジ/薄橙の罫線・見出しセルの表は Tesseract が罫線を枠と誤認して
+ * セル内の数字を読み飛ばしやすい。暖色系の罫線・背景を白に消去し、2倍拡大＋黒文字強調する。
+ */
+function buildWarmTableCleanOcrDataUrl(
+  img: HTMLImageElement,
+  srcCtx: CanvasRenderingContext2D,
+  srcWidth: number,
+  srcHeight: number,
+): string | undefined {
+  try {
+    const sampleData = srcCtx.getImageData(0, 0, srcWidth, srcHeight).data;
+    let sampleCount = 0;
+    let warmCount = 0;
+    let lightCount = 0;
+    const step = Math.max(2, Math.floor(Math.min(srcWidth, srcHeight) / 140));
+    for (let y = 0; y < srcHeight; y += step) {
+      for (let x = 0; x < srcWidth; x += step) {
+        const idx = (y * srcWidth + x) * 4;
+        const r = sampleData[idx];
+        const g = sampleData[idx + 1];
+        const b = sampleData[idx + 2];
+        sampleCount += 1;
+        if (r > 180 && g > 110 && r - b > 40) {
+          warmCount += 1;
+        }
+        if (Math.min(r, g, b) > 190) {
+          lightCount += 1;
+        }
+      }
+    }
+
+    if (sampleCount === 0 || warmCount / sampleCount < 0.04 || lightCount / sampleCount < 0.3) {
+      return undefined;
+    }
+
+    const scale = Math.min(2, 2560 / Math.max(img.width, img.height, 1));
+    const w2 = Math.max(1, Math.round(img.width * scale));
+    const h2 = Math.max(1, Math.round(img.height * scale));
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = w2;
+    outCanvas.height = h2;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) return undefined;
+
+    outCtx.fillStyle = '#FFFFFF';
+    outCtx.fillRect(0, 0, w2, h2);
+    outCtx.imageSmoothingEnabled = true;
+    outCtx.drawImage(img, 0, 0, w2, h2);
+
+    const imgData = outCtx.getImageData(0, 0, w2, h2);
+    const d = imgData.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      let v = 255;
+      if (mx < 155 && mx - mn < 45) {
+        v = mx < 110 ? 0 : Math.min(255, (mx - 110) * 4);
+      }
+      d[i] = v;
+      d[i + 1] = v;
+      d[i + 2] = v;
+      d[i + 3] = 255;
+    }
+    outCtx.putImageData(imgData, 0, 0);
+    return outCanvas.toDataURL('image/png');
+  } catch {
+    return undefined;
+  }
+}
+
 export async function compressScreenshotFile(file: File): Promise<PreparedScreenshot> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -125,7 +200,9 @@ export async function compressScreenshotFile(file: File): Promise<PreparedScreen
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
-        const ocrDataUrl = buildLightTextOcrDataUrl(ctx, width, height);
+        const ocrDataUrl =
+          buildLightTextOcrDataUrl(ctx, width, height) ??
+          buildWarmTableCleanOcrDataUrl(img, ctx, width, height);
         const outMime = 'image/jpeg';
         const dataUrl = canvas.toDataURL(outMime, 0.88);
         const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
@@ -178,7 +255,8 @@ ${investmentListText || '（未登録）'}
    - 銀行残高: recordType="bank_balance", accountId に該当口座ID
    - クレカ請求: recordType="card_bill", accountId に該当カードID, dueDate="YYYY-MM-DD"
    - 株/NISA/iDeCo評価額: recordType="investment_value", investmentId に該当投資ID
-   - 光熱費（電気/ガス/水道）: recordType="utility_bill", utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth="YYYY-MM", coveredMonths=(水道や2ヶ月請求は 2、それ以外は 1), usageValue(数値), usageUnit=("kWh"|"m3"), dueDate="YYYY-MM-DD|null", accountId(振込票/現金なら null、引落口座/カードが明記されていれば該当ID)
+   - 光熱費（電気/ガス/水道）: recordType="utility_bill", utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth="YYYY-MM", coveredMonths=(水道や2ヶ月請求は 2、それ以外は 1), usageValue(数値), usageUnit=("kWh"|"m3"), utilityStatus=("paid"|"scheduled"), dueDate="YYYY-MM-DD|null", accountId(振込票/現金なら null、引落口座/カードが明記されていれば該当ID)
+   - 「過去のご使用実績」のような横並びの12ヶ月表（1月〜6月・7月〜12月、ご使用量 kWh、ご請求金額 円）がある場合は、必ず12ヶ月すべてを batchItems 配列に utility_bill として展開してください（年が書かれていない場合は直近12ヶ月の年月を推定）。
 5. 単一の光熱費検針票/Web明細でも、必ず batchItems 配列に 1 件の utility_bill オブジェクトを入れてください。
 
 JSON出力形式:

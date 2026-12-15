@@ -76,7 +76,8 @@ ${investmentListText || '（未登録）'}
 3. 第四北越銀行のように夫・妻の両方に口座がある場合は、現在の操作ユーザー (${activeOwnerLabel}) に合う方の account id を優先してください。
 4. Moneytree一覧、SBI証券の保有株/NISA/iDeCo一覧、または複数明細のある引き落とし通知メールのように「1枚の中に複数の口座・銘柄・明細」がある場合は、batchItems 配列にすべての項目を返してください。
 5. 光熱費（utility_bill）の場合は、単一画像でも batchItems 配列に 1 件入れ、utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth("YYYY-MM"), coveredMonths(水道や2ヶ月分は 2、通常は 1), usageValue(数値), usageUnit=("kWh"|"m3"), dueDate("YYYY-MM-DD|null") を返してください。
-6. クレジットカードや光熱費の引き落とし日・納期限が読み取れる場合は dueDate ("YYYY-MM-DD") と billingMonth ("YYYY-MM") を返してください。
+6. 東北電力「過去のご使用実績」のような横並びの12ヶ月表（1月〜6月・7月〜12月、ご使用量 kWh、ご請求金額 円）の場合は、12ヶ月すべてを batchItems に展開してください（年が不明な場合は直近12ヶ月のYYYY-MMを推定）。
+7. クレジットカードや光熱費の引き落とし日・納期限が読み取れる場合は dueDate ("YYYY-MM-DD") と billingMonth ("YYYY-MM") を返してください。
 
 返すJSONスキーマ:
 {
