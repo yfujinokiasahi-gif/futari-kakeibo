@@ -433,16 +433,20 @@ function syncBillingEmailsToSupabase() {
     GmailApp.createLabel(CONFIG.PROCESSED_LABEL);
 
   const query =
-    '(from:SMBC_service@dn.smbc.co.jp OR from:tohoku-epco.co.jp OR subject:口座引き落としの事前お知らせ OR subject:dカード OR subject:Vpass OR subject:東北電力 OR subject:よりそうeねっと OR subject:電気料金 OR subject:ガス料金 OR subject:水道料金) ' +
+    '(from:SMBC_service@dn.smbc.co.jp OR from:tohoku-epco.co.jp OR subject:口座引き落としの事前お知らせ OR subject:三井住友 OR subject:Olive OR subject:dカード OR subject:Vpass OR subject:東北電力 OR subject:よりそうeねっと OR subject:電気料金 OR subject:ガス料金 OR subject:水道料金) ' +
     `-label:"${CONFIG.PROCESSED_LABEL}" newer_than:${CONFIG.LOOKBACK_DAYS}d`;
 
   const threads = GmailApp.search(query, 0, 20);
+  Logger.log(`Gmail検索ヒット: ${threads.length}件`);
   const pending = [];
 
   threads.forEach((thread) => {
     const messages = thread.getMessages();
     const latestMsg = messages[messages.length - 1];
-    const parsed = parseBillingEmail_(latestMsg.getSubject(), latestMsg.getPlainBody());
+    const subject = latestMsg.getSubject();
+    const parsed = parseBillingEmail_(subject, latestMsg.getPlainBody());
+    const hitCount = parsed.items ? parsed.items.length : 0;
+    Logger.log(`確認: [${subject}] -> 抽出 ${hitCount}件`);
     if (parsed.infoNote) {
       Logger.log(parsed.infoNote);
     }

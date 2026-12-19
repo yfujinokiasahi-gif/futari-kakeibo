@@ -176,17 +176,22 @@ function parseBillingEmail_(subject, body) {
 
 function syncBillingEmailsToSupabase() {
   const label = GmailApp.getUserLabelByName(CONFIG.PROCESSED_LABEL) || GmailApp.createLabel(CONFIG.PROCESSED_LABEL);
-  const query = '(from:SMBC_service@dn.smbc.co.jp OR from:tohoku-epco.co.jp OR subject:口座引き落としの事前お知らせ OR subject:dカード OR subject:Vpass OR subject:東北電力 OR subject:よりそうeねっと OR subject:電気料金 OR subject:ガス料金 OR subject:水道料金) -label:"' + CONFIG.PROCESSED_LABEL + '" newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
+  const query = '(from:SMBC_service@dn.smbc.co.jp OR from:tohoku-epco.co.jp OR subject:口座引き落としの事前お知らせ OR subject:三井住友 OR subject:Olive OR subject:dカード OR subject:Vpass OR subject:東北電力 OR subject:よりそうeねっと OR subject:電気料金 OR subject:ガス料金 OR subject:水道料金) -label:"' + CONFIG.PROCESSED_LABEL + '" newer_than:' + CONFIG.LOOKBACK_DAYS + 'd';
   const threads = GmailApp.search(query, 0, 20);
+  Logger.log('Gmail検索ヒット: ' + threads.length + '件');
   const parsed = [];
   const pendingThreads = [];
   threads.forEach((th) => {
     const msg = th.getMessages().pop();
     const hits = parseBillingEmail_(msg.getSubject(), msg.getPlainBody());
+    Logger.log('確認: [' + msg.getSubject() + '] -> 抽出 ' + hits.length + '件');
     if (hits.length > 0) pendingThreads.push(th);
     hits.forEach((h) => parsed.push({ hit: h }));
   });
-  if (parsed.length === 0) return;
+  if (parsed.length === 0) {
+    Logger.log('新規の取込対象メールはありませんでした。');
+    return;
+  }
   const cleanCode = CONFIG.SYNC_CODE.toUpperCase().trim();
   const hash = sha256Hex_(cleanCode + ':' + CONFIG.PASSCODE);
   const pull = callSupabaseRpc_('sync_pull_household', { p_sync_code: cleanCode, p_passcode_hash: hash });
@@ -226,6 +231,7 @@ function syncBillingEmailsToSupabase() {
   const push = callSupabaseRpc_('sync_push_household', { p_sync_code: cleanCode, p_passcode_hash: hash, p_state: st, p_expected_version: pull.version });
   if (!push.ok) throw new Error('Supabase push failed: ' + push.error);
   pendingThreads.forEach((th) => th.addLabel(label));
+  Logger.log('Supabaseへ ' + parsed.length + '件（' + pendingThreads.length + '通）を反映しました (v' + push.version + ')');
 }`;
 }
 
