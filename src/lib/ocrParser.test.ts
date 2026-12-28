@@ -521,3 +521,57 @@ describe('multi-month utility history table OCR / PDF parser', () => {
   });
 });
 
+describe('JA 購買取引明細書 (LPガス) OCR parser', () => {
+  it('detects OCR-spaced L P ガス, computes pointer delta m3, picks お買上げ合計, and ignores footer bank transfer guide', () => {
+    const raw = [
+      '購買 取引 明細 書',
+      '80920L P ガス 基本 料金 10 % 2500',
+      'L P ガス 設備 料金 0',
+      '訪 回 指針 512. 60 10 % 115 9840',
+      '前 回 指針 501. 10',
+      'ぐ 〇 の 〇 お 買上 げ 合 計 〇 ぐ の 12340 1121',
+      '80926 入 金 14200',
+      '振込 口座 が 不明 な 場合 は 以下 の 第 四 北 越 銀行 へ 振込 くだ さい 。',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-28'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(12340);
+    expect(res.billingMonth).toBe('2026-09');
+    expect(res.suggestedAccountId).toBe('');
+    expect(res.batchItems?.[0]).toMatchObject({
+      recordType: 'utility_bill',
+      utilityKind: 'gas',
+      providerName: 'LPガス（JA）',
+      amount: 12340,
+      billingMonth: '2026-09',
+      usageValue: 11.5,
+      usageUnit: 'm3',
+    });
+  });
+
+  it('picks rightmost 当月請求額合計 even when smaller than 前月請求額合計 and parses bare Reiwa dates', () => {
+    const raw = [
+      '購買取引明細書',
+      '明細書発行日 | お支払い期日',
+      '8年09月30日 8年10月20日',
+      '80920 LPガス基本料金 2,100',
+      '前月請求額合計 当月ご入金額 当月お買い上げ額 当月請求額合計',
+      '14,200 14,200 7,890 7,890',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-28'));
+    expect(res.recordType).toBe('utility_bill');
+    expect(res.amount).toBe(7890);
+    expect(res.billingMonth).toBe('2026-09');
+    expect(res.dueDate).toBe('2026-10-20');
+    expect(res.batchItems?.[0]).toMatchObject({
+      utilityKind: 'gas',
+      providerName: 'LPガス（JA）',
+      amount: 7890,
+      billingMonth: '2026-09',
+      dueDate: '2026-10-20',
+    });
+  });
+});
+

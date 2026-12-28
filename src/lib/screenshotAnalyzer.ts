@@ -257,6 +257,7 @@ ${investmentListText || '（未登録）'}
    - 株/NISA/iDeCo評価額: recordType="investment_value", investmentId に該当投資ID
    - 光熱費（電気/ガス/水道）: recordType="utility_bill", utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth="YYYY-MM", coveredMonths=(水道や2ヶ月請求は 2、それ以外は 1), usageValue(数値), usageUnit=("kWh"|"m3"), utilityStatus=("paid"|"scheduled"), dueDate="YYYY-MM-DD|null", accountId(振込票/現金なら null、引落口座/カードが明記されていれば該当ID)
    - 「過去のご使用実績」のような横並びの12ヶ月表（1月〜6月・7月〜12月、ご使用量 kWh、ご請求金額 円）がある場合は、必ず12ヶ月すべてを batchItems 配列に utility_bill として展開してください（年が書かれていない場合は直近12ヶ月の年月を推定）。
+   - JA「購買取引明細書」（LPガス等）の場合は、当月請求額合計 / お買上げ合計を amount にしてください（前月請求額合計・入金額・基本料金・うち消費税等は主金額にしない）。「8年10月31日」のような元号省略日付は令和8年（2026-10-31）として解釈し、m3表記がない場合は「今回指針 − 前回指針」を usageValue（m3）に算出してください。
 5. 単一の光熱費検針票/Web明細でも、必ず batchItems 配列に 1 件の utility_bill オブジェクトを入れてください。
 
 JSON出力形式:

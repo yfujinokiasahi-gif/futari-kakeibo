@@ -210,41 +210,84 @@ export function extractAmountCandidates(normalizedText: string): AmountCandidate
     .slice(0, 6);
 }
 
+function extractFullOrReiwaDates(line: string): Array<{ iso: string; index: number }> {
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const results: Array<{ iso: string; index: number }> = [];
+  const usedRanges: Array<[number, number]> = [];
+  const overlaps = (start: number, end: number) =>
+    usedRanges.some(([s, e]) => start < e && end > s);
+
+  const reiwaRe = /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = reiwaRe.exec(line)) !== null) {
+    const eraYear = m[1] === '元' ? 1 : Number(m[1]);
+    const y = 2018 + eraYear;
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (y >= 2019 && y <= 2050 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      results.push({ iso: `${y}-${pad2(mo)}-${pad2(d)}`, index: m.index });
+      usedRanges.push([m.index, m.index + m[0].length]);
+    }
+  }
+
+  const adRe = /(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/g;
+  while ((m = adRe.exec(line)) !== null) {
+    if (overlaps(m.index, m.index + m[0].length)) continue;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (y >= 2020 && y <= 2050 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      results.push({ iso: `${y}-${pad2(mo)}-${pad2(d)}`, index: m.index });
+      usedRanges.push([m.index, m.index + m[0].length]);
+    }
+  }
+
+  // Bare Reiwa dates without 令和/R prefix (e.g. 8年10月31日 -> 2026-10-31)
+  const bareReiwaRe = /(?:^|[^\d])(\d{1,2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/g;
+  while ((m = bareReiwaRe.exec(line)) !== null) {
+    const start = m.index;
+    const end = m.index + m[0].length;
+    if (overlaps(start, end)) continue;
+    const era = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (era >= 1 && era <= 30 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      const y = 2018 + era;
+      results.push({ iso: `${y}-${pad2(mo)}-${pad2(d)}`, index: start });
+      usedRanges.push([start, end]);
+    }
+  }
+
+  return results.sort((a, b) => a.index - b.index);
+}
+
 export function extractDueDate(
   normalizedText: string,
   referenceDate = new Date(),
 ): string | undefined {
   const lines = normalizedText.split(/\r?\n/);
-  // Prefer lines mentioning payment date
+  const entries = lines.map((line, idx) => ({
+    line,
+    prevLine: idx > 0 ? lines[idx - 1] : '',
+  }));
+  const dueHeaderRe = /引落|支払|振替|期日|納期限/;
+  // Prefer lines mentioning payment date or directly under a payment-date header row
   const prioritized = [
-    ...lines.filter((l) => /引落|支払|振替|期日|納期限/.test(l)),
-    ...lines,
+    ...entries.filter((e) => dueHeaderRe.test(e.line) || dueHeaderRe.test(e.prevLine)),
+    ...entries,
   ];
 
-  for (const line of prioritized) {
-    // 令和8年12月10日 / 令和元年12月10日 / R8.12.10
-    const reiwa = line.match(
-      /(?:令和|R)\s*(元|\d{1,2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?/i,
-    );
-    if (reiwa) {
-      const eraYear = reiwa[1] === '元' ? 1 : Number(reiwa[1]);
-      const y = 2018 + eraYear;
-      const m = Number(reiwa[2]);
-      const d = Number(reiwa[3]);
-      if (y >= 2019 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  for (const { line, prevLine } of prioritized) {
+    const dates = extractFullOrReiwaDates(line);
+    if (dates.length >= 2) {
+      const ctx = `${prevLine} ${line}`;
+      if (/発行日/.test(ctx) && /期日|支払/.test(ctx)) {
+        return dates[dates.length - 1].iso;
       }
+      return dates[0].iso;
     }
-
-    // 2026年12月10日 or 2026/12/10 or 2026-12-10
-    const full = line.match(/(\d{4})\s*[年/-]\s*(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/);
-    if (full) {
-      const y = Number(full[1]);
-      const m = Number(full[2]);
-      const d = Number(full[3]);
-      if (y >= 2020 && y <= 2050 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-      }
+    if (dates.length === 1) {
+      return dates[0].iso;
     }
 
     // 12月10日 or 12/10
@@ -369,6 +412,32 @@ export function extractBillingMonth(
     }
   }
 
+  // 6. 発行日・検針日行（またはその直前行にラベルがある行）の日付
+  const lines = normalizedText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const prevLine = i > 0 ? lines[i - 1] : '';
+    if (/発行日|検針日/.test(line) || /発行日|検針日/.test(prevLine)) {
+      const dates = extractFullOrReiwaDates(line);
+      if (dates.length > 0) {
+        return { billingMonth: dates[0].iso.slice(0, 7), isTwoMonthSpan: false };
+      }
+    }
+  }
+
+  // 7. JA 5桁和暦取引日（例: 81020LPガス -> 2026-10）
+  for (const line of lines) {
+    if (!/ガス|水道|電気|L\s*P/i.test(line)) continue;
+    const txMatch = line.match(
+      /(?<!\d)([1-9])(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?=\D|$)/,
+    );
+    if (txMatch) {
+      const y = 2018 + Number(txMatch[1]);
+      const m = txMatch[2];
+      return { billingMonth: `${y}-${m}`, isTwoMonthSpan: false };
+    }
+  }
+
   if (fallbackDueDate && /^\d{4}-\d{2}/.test(fallbackDueDate)) {
     return { billingMonth: fallbackDueDate.slice(0, 7), isTwoMonthSpan: false };
   }
@@ -420,6 +489,55 @@ export function extractUtilityUsage(
       }
     }
   }
+
+  // Fallback: compute gas/water usage from meter pointer delta (今回指針 - 前回指針)
+  const pointerLines = lines.filter((l) => /指針/.test(l));
+  if (pointerLines.length >= 2) {
+    const parsePointer = (line: string): number | null => {
+      const afterLabel = line.match(/指針[^\d]{0,8}(\d{1,6})(?:\s*[.,]\s*(\d{1,2}))?/);
+      if (afterLabel) {
+        const raw = afterLabel[2] ? `${afterLabel[1]}.${afterLabel[2]}` : afterLabel[1];
+        const v = Number(raw);
+        if (Number.isFinite(v) && v >= 0) return v;
+      }
+      const decMatch = line.match(/(\d{1,6})\s*[.,]\s*(\d{1,2})/);
+      if (decMatch) {
+        const v = Number(`${decMatch[1]}.${decMatch[2]}`);
+        if (Number.isFinite(v) && v >= 0) return v;
+      }
+      return null;
+    };
+
+    const prevLine = pointerLines.find((l) => /前回.*指針/.test(l));
+    const currLine = pointerLines.find((l) => /今回.*指針/.test(l));
+    const prevVal = prevLine ? parsePointer(prevLine) : null;
+    let currVal = currLine ? parsePointer(currLine) : null;
+
+    // Handle OCR-garbled 今回 (e.g. 訪回指針 / 入回指針) by picking the other pointer line
+    if (currVal === null && prevVal !== null) {
+      for (const pl of pointerLines) {
+        if (pl === prevLine) continue;
+        const candidate = parsePointer(pl);
+        if (candidate !== null && candidate !== prevVal) {
+          currVal = candidate;
+          break;
+        }
+      }
+    }
+
+    if (
+      currVal !== null &&
+      prevVal !== null &&
+      currVal > prevVal &&
+      currVal - prevVal < 500
+    ) {
+      return {
+        usageValue: Math.round((currVal - prevVal) * 100) / 100,
+        usageUnit: 'm3',
+      };
+    }
+  }
+
   return { usageUnit: 'm3' };
 }
 
@@ -791,7 +909,7 @@ export function parseUtilitySlipOcrText(
     normalizedText,
   );
   const isGas =
-    /ガス料金|都市ガス|プロパンガス|LP\s*ガス|LPG|ガス(?:ご?使用量|料金)|北陸ガス|東京ガス|大阪ガス|東邦ガス|西部ガス|蒲原ガス|越後天然ガス|ニチガス|京葉ガス|静岡ガス|(?:ガス.*検針|検針.*ガス)/i.test(
+    /ガス料金|都市ガス|プロパンガス|L\s*P\s*ガス|L\s*P\s*G|ガス(?:基本|設備|従量)?料金|ガス(?:ご?使用量|使用量)|北陸ガス|東京ガス|大阪ガス|東邦ガス|西部ガス|蒲原ガス|越後天然ガス|ニチガス|京葉ガス|静岡ガス|(?:ガス.*検針|検針.*ガス)/i.test(
       normalizedText,
     );
   const isElectric =
@@ -819,6 +937,10 @@ export function parseUtilitySlipOcrText(
     );
     if (known) {
       providerName = known[1];
+    } else if (/L\s*P\s*ガス|L\s*P\s*G/i.test(normalizedText)) {
+      providerName = /購買取引明細書|組合|農協|\bJA\b/i.test(normalizedText)
+        ? 'LPガス（JA）'
+        : 'LPガス';
     } else {
       const m = normalizedText.match(/([一-龥ァ-ヶーA-Za-z]{2,12}ガス)/);
       if (m && !/プロパン|都市/.test(m[1])) {
@@ -852,10 +974,10 @@ export function parseUtilitySlipOcrText(
     .filter(Boolean);
 
   const highKw =
-    /(?:今回)?ご?請求(?:予定)?(?:金額|額)|請求合計|料金合計|お?支払(?:い)?(?:予定)?(?:金額|額)|口座振替(?:予定)?(?:金額|額)|引落(?:予定)?(?:金額|額)|納入(?:金額|額)|合\s*計/;
+    /(?:今回)?ご?請求(?:予定)?(?:金額|額)|請求合計|料金合計|お?支払(?:い)?(?:予定)?(?:金額|額)|口座振替(?:予定)?(?:金額|額)|引落(?:予定)?(?:金額|額)|納入(?:金額|額)|お買上(?:げ)?合計|当月請求額合計|当月お買い上げ額|合\s*計/;
   const medKw = /(?:電気|ガス|上下水道|水道)(?:ご?使用)?料金/;
   const penaltyKw =
-    /基本料金|従量料金|燃料費調整|原料費調整|再エネ|再生可能|消費税|内消費税|うち消費税|下水道使用料|前回|前年|ポイント|\bpt\b/i;
+    /基本料金|設備料金|従量料金|燃料費調整|原料費調整|再エネ|再生可能|消費税|内消費税|うち消費税|下水道使用料|前回|前年|前月請求|当月ご入金|入金額|ご入金|入金|ポイント|\bpt\b/i;
 
   const scored = new Map<number, AmountCandidate>();
   let hasExplicitTotal = false;
@@ -878,9 +1000,27 @@ export function parseUtilitySlipOcrText(
       .replace(/\d{4}[/-]\d{1,2}[/-]\d{1,2}/g, ' ')
       .replace(/\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/g, ' ')
       .replace(/(?:令和|R)\s*(?:元|\d{1,2})\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?/gi, ' ')
+      .replace(/(?<!\d)\d{1,2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/g, ' ')
+      .replace(
+        /(?<!\d)[1-9](?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?=\s*(?:L\s*P|ガス|入金|水道|電気))/gi,
+        ' ',
+      )
       .replace(/,\s+(?=\d{3})/g, ',')
       .replace(/(\d{1,3})\.(\d{3})(?!\d)/g, '$1,$2');
     const prevLine = i > 0 ? lines[i - 1] : '';
+    const prev2Line = i > 1 ? lines[i - 2] : '';
+    const summaryHeaderCtx = `${prevLine} ${prev2Line}`;
+    const isSummaryValueRow =
+      /前月請求/.test(summaryHeaderCtx) && /当月請求/.test(summaryHeaderCtx);
+    const isPurchaseTotalLine = /お買上(?:げ)?合計/.test(line);
+
+    const lineMatches: Array<{
+      value: number;
+      hasComma: boolean;
+      hasCurrency: boolean;
+      nearBefore: string;
+      rawMatch: string;
+    }> = [];
 
     let match: RegExpExecArray | null;
     numPattern.lastIndex = 0;
@@ -943,14 +1083,53 @@ export function parseUtilitySlipOcrText(
         continue;
       }
 
+      lineMatches.push({
+        value,
+        hasComma,
+        hasCurrency,
+        nearBefore,
+        rawMatch: match[0],
+      });
+    }
+
+    if (isSummaryValueRow && lineMatches.length >= 2) {
+      const rightmost = lineMatches[lineMatches.length - 1];
+      let score = 13;
+      if (rightmost.hasCurrency) score += 3;
+      if (rightmost.hasComma) score += 2;
+      hasExplicitTotal = true;
+      const existing = scored.get(rightmost.value);
+      if (!existing || existing.score < score) {
+        scored.set(rightmost.value, {
+          amount: rightmost.value,
+          label: '当月請求額合計',
+          score,
+        });
+      }
+      continue;
+    }
+
+    for (let mIdx = 0; mIdx < lineMatches.length; mIdx += 1) {
+      const lm = lineMatches[mIdx];
       let score = 1;
       let label = '候補金額';
-      if (hasCurrency) score += 3;
-      if (hasComma) score += 2;
+      if (lm.hasCurrency) score += 3;
+      if (lm.hasComma) score += 2;
 
-      const localContext = `${nearBefore} ${match[0]}`;
+      const localContext = `${lm.nearBefore} ${lm.rawMatch}`;
       let isHighOnThis = false;
-      if (highKw.test(localContext)) {
+      if (
+        isPurchaseTotalLine &&
+        mIdx === 0
+      ) {
+        score += 11;
+        label = '当月お買上げ合計';
+        isHighOnThis = true;
+        hasExplicitTotal = true;
+      } else if (isPurchaseTotalLine && mIdx > 0 && lineMatches[0].value >= lm.value * 3) {
+        // Trailing tax column on お買上げ合計 row
+        score -= 6;
+      } else if (highKw.test(localContext)) {
         score += 10;
         label = '請求合計';
         isHighOnThis = true;
@@ -981,9 +1160,9 @@ export function parseUtilitySlipOcrText(
 
       if (score <= 0) continue;
 
-      const existing = scored.get(value);
+      const existing = scored.get(lm.value);
       if (!existing || existing.score < score) {
-        scored.set(value, { amount: value, label, score });
+        scored.set(lm.value, { amount: lm.value, label, score });
       }
     }
   }
