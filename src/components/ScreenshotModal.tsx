@@ -11,9 +11,10 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { EXPENSE_CATEGORIES } from '../data/presets';
 import { BatchScreenshotInputItem } from '../hooks/useHouseholdStore';
 import { parseBillingEmailText } from '../lib/emailParser';
-import { getCurrentMonth, UTILITY_META } from '../lib/finance';
+import { getCurrentMonth, getTodayISO, UTILITY_META } from '../lib/finance';
 import { parseOcrTextToBankData } from '../lib/ocrParser';
 import {
   analyzeScreenshot,
@@ -22,10 +23,12 @@ import {
 } from '../lib/screenshotAnalyzer';
 import {
   Account,
+  CategoryId,
   CoupleNames,
   InputSource,
   InvestmentAsset,
   MemberRole,
+  Owner,
   ScreenshotAnalysisResult,
   UtilityKind,
 } from '../types/kakeibo';
@@ -40,7 +43,7 @@ interface ScreenshotQueueItem {
   progressPct: number;
   progressText: string;
   analysis: ScreenshotAnalysisResult | null;
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill' | 'expense';
   accountId: string;
   investmentId: string;
   newInvestmentName: string;
@@ -51,6 +54,10 @@ interface ScreenshotQueueItem {
   usageStr: string;
   usageUnit: 'kWh' | 'm3';
   utilityStatus: 'scheduled' | 'paid';
+  expenseTitle: string;
+  categoryId: CategoryId;
+  expenseOwner: Owner;
+  transactionDate: string;
   amountStr: string;
   dueDate: string;
   noteOverride?: string;
@@ -157,6 +164,12 @@ const SAMPLE_BUTTONS: Array<{ id: SamplePresetId; label: string; hintText: strin
     label: '水道検針票・2ヶ月分（¥7,800）',
     hintText:
       '上下水道使用量・料金のお知らせ\n11月〜12月分（2ヶ月分）\n今回ご請求予定額 7,800円\nご使用水量 36 m3\n納期限：2026年12月28日',
+  },
+  {
+    id: 'car_repair_bill',
+    label: '自動車整備・請求書（¥18,480）',
+    hintText:
+      '整備明細書（サンプル）\nサンプル自動車整備工場\n合計 16,800円\n消費税(10%) 1,680円\n総計 18,480円\n発行日 8年12月15日',
   },
 ];
 
@@ -282,6 +295,10 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         usageStr: '',
         usageUnit: 'kWh',
         utilityStatus: 'scheduled',
+        expenseTitle: '',
+        categoryId: 'other_expense',
+        expenseOwner: 'shared',
+        transactionDate: getTodayISO(),
         amountStr: '',
         dueDate: defaultDueDateForAccount(initialAccount),
       };
@@ -330,7 +347,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
       if (finalResult.batchItems && finalResult.batchItems.length >= 2) {
         const expandedRows: ScreenshotQueueItem[] = finalResult.batchItems.map((b, idx) => {
           const itemAccId =
-            b.recordType === 'utility_bill'
+            b.recordType === 'utility_bill' || b.recordType === 'expense'
               ? b.accountId ?? ''
               : b.recordType === 'investment_value'
                 ? initialAccount?.id || activeAccounts[0]?.id || ''
@@ -371,9 +388,13 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
             usageStr: b.usageValue !== undefined ? String(b.usageValue) : '',
             usageUnit: b.usageUnit ?? uMeta.usageUnit,
             utilityStatus: b.utilityStatus ?? 'scheduled',
+            expenseTitle: b.expenseTitle || b.label || '',
+            categoryId: b.categoryId ?? 'other_expense',
+            expenseOwner: b.owner ?? 'shared',
+            transactionDate: b.transactionDate || getTodayISO(),
             amountStr: b.amount > 0 ? String(b.amount) : '',
             dueDate:
-              b.recordType === 'utility_bill'
+              b.recordType === 'utility_bill' || b.recordType === 'expense'
                 ? b.dueDate ?? finalResult.dueDate ?? ''
                 : b.dueDate || defaultDueDateForAccount(itemAcc),
             noteOverride: b.note,
@@ -455,8 +476,39 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         continue;
       }
 
+      if (
+        finalResult.batchItems?.length === 1 &&
+        finalResult.batchItems[0].recordType === 'expense'
+      ) {
+        const singleExp = finalResult.batchItems[0];
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.id === id
+              ? {
+                  ...q,
+                  previewUrl: resolvedPreview,
+                  status: 'ready',
+                  progressPct: 100,
+                  progressText: '解析完了',
+                  analysis: finalResult,
+                  recordType: 'expense',
+                  accountId: singleExp.accountId ?? '',
+                  expenseTitle: singleExp.expenseTitle || singleExp.label || '',
+                  categoryId: singleExp.categoryId ?? 'other_expense',
+                  expenseOwner: singleExp.owner ?? 'shared',
+                  transactionDate: singleExp.transactionDate || getTodayISO(),
+                  amountStr: singleExp.amount > 0 ? String(singleExp.amount) : '',
+                  dueDate: '',
+                  noteOverride: singleExp.note,
+                }
+              : q,
+          ),
+        );
+        continue;
+      }
+
       const resolvedAccountId =
-        finalResult.recordType === 'utility_bill'
+        finalResult.recordType === 'utility_bill' || finalResult.recordType === 'expense'
           ? finalResult.suggestedAccountId || ''
           : preselectedAccountId && finalResult.detectedPreset === 'other'
             ? preselectedAccountId
@@ -478,7 +530,8 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                 amountStr: finalResult.amount !== null ? String(finalResult.amount) : '',
                 dueDate:
                   finalResult.dueDate ||
-                  (finalResult.recordType === 'utility_bill'
+                  (finalResult.recordType === 'utility_bill' ||
+                  finalResult.recordType === 'expense'
                     ? ''
                     : defaultDueDateForAccount(resolvedAccount)),
               }
@@ -505,15 +558,17 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
       const hasInv = sameImageRows.some((q) => q.recordType === 'investment_value');
 
       let nextRecordType: ScreenshotQueueItem['recordType'] =
-        sourceItem.recordType === 'utility_bill' ? 'utility_bill' : 'bank_balance';
+        sourceItem.recordType === 'utility_bill' || sourceItem.recordType === 'expense'
+          ? sourceItem.recordType
+          : 'bank_balance';
       let nextAccountId =
-        sourceItem.recordType === 'utility_bill'
+        sourceItem.recordType === 'utility_bill' || sourceItem.recordType === 'expense'
           ? ''
           : activeAccounts.find((a) => a.type === 'bank' && !usedAccountIds.has(a.id))?.id ??
             activeAccounts.find((a) => a.type === 'bank')?.id ??
             sourceItem.accountId;
 
-      if (sourceItem.recordType !== 'utility_bill') {
+      if (sourceItem.recordType !== 'utility_bill' && sourceItem.recordType !== 'expense') {
         if (!hasCard && cardAccounts.length > 0 && sameImageRows.length === 1) {
           nextRecordType = 'card_bill';
           nextAccountId = cardAccounts[0].id;
@@ -563,9 +618,15 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         usageStr: '',
         usageUnit: nextUtilMeta.usageUnit,
         utilityStatus: 'scheduled',
+        expenseTitle: '',
+        categoryId: sourceItem.categoryId || 'other_expense',
+        expenseOwner: sourceItem.expenseOwner || 'shared',
+        transactionDate: sourceItem.transactionDate || getTodayISO(),
         amountStr: '',
         dueDate:
-          nextRecordType === 'utility_bill' ? '' : defaultDueDateForAccount(nextAcc),
+          nextRecordType === 'utility_bill' || nextRecordType === 'expense'
+            ? ''
+            : defaultDueDateForAccount(nextAcc),
       };
 
       const idx = prev.findIndex((q) => q.id === sourceItem.id);
@@ -615,6 +676,21 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
         dueDate: item.dueDate || undefined,
         accountId: item.accountId || undefined,
         utilityStatus: item.utilityStatus,
+        amount: cleanAmount,
+        source,
+        note: item.noteOverride ?? `${item.fileName} より反映`,
+      };
+    }
+
+    if (item.recordType === 'expense') {
+      return {
+        recordType: 'expense',
+        categoryId: item.categoryId,
+        owner: item.expenseOwner,
+        expenseTitle:
+          item.expenseTitle.trim() || item.fileName.split(' — ')[0] || '支出・請求書',
+        transactionDate: item.transactionDate || getTodayISO(),
+        accountId: item.accountId || undefined,
         amount: cleanAmount,
         source,
         note: item.noteOverride ?? `${item.fileName} より反映`,
@@ -1164,7 +1240,7 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
               郵便の検針票（写真）・スクショ・PDFを選択（複数まとめてOK）
             </div>
             <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-              銀行・クレカ・Moneytree・電気（東北電力PDF/画面）・ガス・水道の検針票を読み取れます
+              銀行・クレカ・Moneytree・電気（東北電力PDF/画面）・ガス・水道・請求書・レシートを読み取れます
             </div>
             <input
               ref={fileInputRef}
@@ -1498,6 +1574,24 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                             >
                               光熱費（電気・ガス・水道）
                             </button>
+                            <button
+                              type="button"
+                              className={`filter-tab ${
+                                item.recordType === 'expense' ? 'active' : ''
+                              }`}
+                              onClick={() =>
+                                updateItem(item.id, {
+                                  recordType: 'expense',
+                                  accountId:
+                                    item.analysis?.recordType === 'expense'
+                                      ? item.accountId
+                                      : '',
+                                  transactionDate: item.transactionDate || getTodayISO(),
+                                })
+                              }
+                            >
+                              支出・請求書・レシート
+                            </button>
                           </div>
 
                           {item.recordType === 'utility_bill' ? (
@@ -1648,6 +1742,102 @@ export const ScreenshotModal: React.FC<ScreenshotModalProps> = ({
                                 >
                                   <option value="scheduled">引き落とし・支払予定</option>
                                   <option value="paid">支払済み</option>
+                                </select>
+                              </div>
+                            </div>
+                          ) : item.recordType === 'expense' ? (
+                            <div className="form-grid form-grid-2">
+                              <div className="field">
+                                <label className="field-label">品目・店名</label>
+                                <input
+                                  type="text"
+                                  className="input"
+                                  placeholder="例: 自動車整備工場・スーパー"
+                                  value={item.expenseTitle}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { expenseTitle: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">金額（円）</label>
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  className="input input-lg-amount tabular-nums"
+                                  placeholder="金額を確認・入力"
+                                  value={item.amountStr}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { amountStr: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">カテゴリ</label>
+                                <select
+                                  className="select"
+                                  value={item.categoryId}
+                                  onChange={(e) =>
+                                    updateItem(item.id, {
+                                      categoryId: e.target.value as CategoryId,
+                                    })
+                                  }
+                                >
+                                  {EXPENSE_CATEGORIES.map((cat) => (
+                                    <option key={cat.id} value={cat.id}>
+                                      {cat.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">日付</label>
+                                <input
+                                  type="date"
+                                  className="input"
+                                  value={item.transactionDate}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { transactionDate: e.target.value })
+                                  }
+                                />
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">負担区分</label>
+                                <select
+                                  className="select"
+                                  value={item.expenseOwner}
+                                  onChange={(e) =>
+                                    updateItem(item.id, {
+                                      expenseOwner: e.target.value as Owner,
+                                    })
+                                  }
+                                >
+                                  <option value="shared">共通</option>
+                                  <option value="husband">{coupleNames.husband}</option>
+                                  <option value="wife">{coupleNames.wife}</option>
+                                </select>
+                              </div>
+
+                              <div className="field">
+                                <label className="field-label">支払方法・口座（任意）</label>
+                                <select
+                                  className="select"
+                                  value={item.accountId}
+                                  onChange={(e) =>
+                                    updateItem(item.id, { accountId: e.target.value })
+                                  }
+                                >
+                                  <option value="">現金・振込・指定なし</option>
+                                  {activeAccounts.map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      {a.name}
+                                    </option>
+                                  ))}
                                 </select>
                               </div>
                             </div>

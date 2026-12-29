@@ -2,6 +2,7 @@ import {
   Account,
   BankPresetKey,
   BatchDetectedItem,
+  CategoryId,
   InvestmentAsset,
   MemberRole,
   ScreenshotAnalysisResult,
@@ -1597,6 +1598,316 @@ export function parseHorizontalUtilityGridText(
   };
 }
 
+function repairDotMatrixAmountTokens(line: string): string {
+  const mapChar = (ch: string): string => {
+    if (ch === 'T') return '7';
+    if (ch === 'Q' || ch === 'O') return '0';
+    if (ch === 'A') return '4';
+    if (ch === 'l' || ch === 'I') return '1';
+    return ch;
+  };
+  return line.replace(
+    /(?<![A-Za-z0-9])(\d{1,3})[.,]\s*([0-9TQOAlI]{3})(?![A-Za-z0-9])/g,
+    (full, head: string, tail: string) => {
+      if (!/\d/.test(tail)) return full;
+      const fixedTail = tail
+        .split('')
+        .map(mapChar)
+        .join('');
+      return `${head},${fixedTail}`;
+    },
+  );
+}
+
+export function parseExpenseDocumentOcrText(
+  normalizedText: string,
+  referenceDate = new Date(),
+): {
+  item: BatchDetectedItem;
+  candidates: AmountCandidate[];
+  categoryId: CategoryId;
+  title: string;
+  transactionDate: string;
+} | null {
+  // Guard: never hijack bank, card, portfolio, or Moneytree screens
+  if (
+    /moneytree|口座一覧|保有資産一覧|全資産|d\s*カード|vpass|olive.*クレジット|三井住友カード|住信\s*sbi|ゆうちょ通帳|普通預金残高|現在高|貯金残高|口座残高|◆明細/i.test(
+      normalizedText,
+    )
+  ) {
+    return null;
+  }
+
+  // Trigger on invoice / repair statement / receipt keywords (備明細 catches clipped 整備明細)
+  if (
+    !/請求書|整備明細|備明細|領収書|レシート|お買い上げ明細|納品書|お見積書|民間車検|車検工場|一般整備|自動車販売|診療明細|調剤明細|税抜金額|課税対象計|登録番号\s*:?\s*T\d{12,13}/i.test(
+      normalizedText,
+    )
+  ) {
+    return null;
+  }
+
+  // Category inference
+  let categoryId: CategoryId = 'other_expense';
+  if (
+    /自動車|動車|車検|剖検|整備|整傷|タイヤ|オイル|ガソリン|給油|イグニッション|ウォッシャー|走行距離|原動機|総排気量|車両重量|CX-\d|5BA-/i.test(
+      normalizedText,
+    )
+  ) {
+    categoryId = 'transport';
+  } else if (/病院|クリニック|医院|歯科|薬局|調剤|診療|医療|保険/.test(normalizedText)) {
+    categoryId = 'insurance';
+  } else if (/スーパー|食品|生鮮|青果|精肉|鮮魚|イオン|セブン|ローソン|ファミマ/.test(normalizedText)) {
+    categoryId = 'food';
+  } else if (/ドラッグ|ホームセンター|日用品|ダイソー|セリア/.test(normalizedText)) {
+    categoryId = 'daily';
+  } else if (/レストラン|カフェ|喫茶|居酒屋|食堂|ホテル|温泉/.test(normalizedText)) {
+    categoryId = 'entertainment';
+  } else if (/携帯|光回線|インターネット|プロバイダ/i.test(normalizedText)) {
+    categoryId = 'telecom';
+  } else if (/家賃|管理費|修繕|リフォーム/.test(normalizedText)) {
+    categoryId = 'housing';
+  }
+
+  // Title extraction
+  let title = '';
+  const vendorMatch = normalizedText.match(
+    /((?:株式会社|有限会社|合同会社|医療法人)[^\s\d()<>（）＜＞\n]{2,14})/,
+  );
+  if (vendorMatch) {
+    const cleaned = vendorMatch[1]
+      .replace(/[|｜:：,，.。、]+$/, '')
+      .trim();
+    if (cleaned.length >= 4) {
+      title =
+        categoryId === 'transport' &&
+        /整備|整傷|備明細|車検|剖検/.test(normalizedText) &&
+        !/整備/.test(cleaned)
+          ? `${cleaned}（整備）`
+          : cleaned;
+    }
+  }
+  if (!title) {
+    if (
+      categoryId === 'transport' &&
+      /整備|整傷|備明細|車検|剖検|自動車|動車/.test(normalizedText)
+    ) {
+      title = '自動車整備・車検';
+    } else if (/請求書/.test(normalizedText)) {
+      title = '請求書・支出';
+    } else {
+      title = 'レシート・支出';
+    }
+  }
+
+  // Date extraction
+  const lines = normalizedText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  let transactionDate = `${referenceDate.getFullYear()}-${pad2(referenceDate.getMonth() + 1)}-${pad2(referenceDate.getDate())}`;
+  const datePriorityLines = [
+    ...lines.filter((l) => /発行|締切|利用日|取引日|日付|請求日/.test(l)),
+    ...lines,
+  ];
+  for (const dl of datePriorityLines) {
+    const found = extractFullOrReiwaDates(dl);
+    if (found.length > 0) {
+      transactionDate = found[0].iso;
+      break;
+    }
+  }
+
+  // Amount extraction
+  const skipLineRe =
+    /お振込|振込先|口座番号|支店|出張所|当座|普通|TEL|FAX|〒|登録番号|お客様コード|伝票\s*No|車台番号|型式指定|類別区分|長さ|車両重量|総排気量|走行距離|\d+\s*km\b/i;
+  const taxIncludedKw =
+    /総\s*計|税込合計|今回ご?請求(?:金額|額)?|ご請求(?:金額|額)|領収(?:金額|額)|お支払い?(?:金額|額)/;
+  const subtotalKw = /合\s*計|小\s*計|今回お買上|税抜(?:金額|額)?|課税対象計|対象計/;
+  const taxKw = /消費税/;
+  const penaltyKw = /繰越|残高|前回|ご入金|入金額|振込|部品|作業|技術|単価/;
+  const summaryHeaderRe = /前回ご請求|ご入金額|調整|振込料|今回お買上|今回ご請求/;
+
+  const numPattern =
+    /(?:¥|\\)?\s*(\d{1,3}(?:,\d{3})+|\d{3,7})\s*(円|%|％|km|L|個|本|回|枚)?/gi;
+
+  const scored = new Map<number, AmountCandidate>();
+  let hasTaxIncludedTotal = false;
+  let preTaxSubtotal: number | null = null;
+  let taxAmount: number | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
+    if (skipLineRe.test(rawLine) && !taxIncludedKw.test(rawLine)) {
+      continue;
+    }
+
+    const repaired = repairDotMatrixAmountTokens(rawLine)
+      .replace(/[（(][0-9A-Za-z]{4,6}[）)]/g, ' ')
+      .replace(/\d{4}[/-]\d{1,2}[/-]\d{1,2}/g, ' ')
+      .replace(/\d{4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?/g, ' ')
+      .replace(/(?:令和|R)\s*(?:元|\d{1,2})\s*[年./-]\s*\d{1,2}\s*[月./-]\s*\d{1,2}\s*日?/gi, ' ')
+      .replace(/(?<!\d)\d{1,2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/g, ' ')
+      .replace(/(?<!\d)\d{1,2}-\d{1,2}(?!\d)/g, ' ')
+      .replace(/,\s+(?=\d{3})/g, ',')
+      .replace(/(\d{1,3})\.(\d{3})(?!\d)/g, '$1,$2');
+
+    const prevLine = i > 0 ? lines[i - 1] : '';
+    const prev2Line = i > 1 ? lines[i - 2] : '';
+    const headerCtx = `${prevLine} ${prev2Line}`;
+    const isSummaryValueRow =
+      (summaryHeaderRe.test(prevLine) || summaryHeaderRe.test(prev2Line)) &&
+      /前回ご請求|今回ご請求|今回お買上/.test(headerCtx) &&
+      !/消費税/.test(repaired);
+
+    const lineMatches: Array<{
+      value: number;
+      hasComma: boolean;
+      hasCurrency: boolean;
+      rawMatch: string;
+    }> = [];
+
+    let m: RegExpExecArray | null;
+    numPattern.lastIndex = 0;
+    while ((m = numPattern.exec(repaired)) !== null) {
+      const unit = (m[2] ?? '').toLowerCase();
+      if (unit && unit !== '円') continue;
+      const rawDigits = m[1].replace(/,/g, '');
+      const hasComma = m[1].includes(',');
+      const nearBefore = repaired.slice(Math.max(0, m.index - 10), m.index);
+      const hasCurrency = unit === '円' || /[¥\\]\s*$/.test(nearBefore);
+
+      if (!hasComma && !hasCurrency) {
+        // Skip years, 6+ digit IDs, and 5-digit voucher numbers on detail rows
+        if (rawDigits.length === 4 && Number(rawDigits) >= 1990 && Number(rawDigits) <= 2100) {
+          continue;
+        }
+        if (rawDigits.length >= 6) continue;
+        if (
+          rawDigits.length === 5 &&
+          /一般整備|整備代金|伝票/.test(rawLine) &&
+          !taxIncludedKw.test(rawLine)
+        ) {
+          continue;
+        }
+      }
+
+      const afterChar = repaired[m.index + m[0].length] ?? '';
+      if (afterChar === '年' || afterChar === '月' || afterChar === '日' || afterChar === '番') {
+        continue;
+      }
+
+      const value = Number(rawDigits);
+      if (!Number.isFinite(value) || value < 100 || value > 9999999) continue;
+      lineMatches.push({ value, hasComma, hasCurrency, rawMatch: m[0] });
+    }
+
+    if (lineMatches.length === 0) continue;
+
+    if (isSummaryValueRow && lineMatches.length >= 2) {
+      const rightmost = lineMatches[lineMatches.length - 1];
+      let score = 14;
+      if (rightmost.hasComma) score += 2;
+      if (rightmost.hasCurrency) score += 2;
+      hasTaxIncludedTotal = true;
+      const existing = scored.get(rightmost.value);
+      if (!existing || existing.score < score) {
+        scored.set(rightmost.value, {
+          amount: rightmost.value,
+          label: '今回ご請求額',
+          score,
+        });
+      }
+      continue;
+    }
+
+    for (const lm of lineMatches) {
+      let score = 1;
+      let label = '候補金額';
+      if (lm.hasCurrency) score += 3;
+      if (lm.hasComma) score += 2;
+
+      const isTaxLine = taxKw.test(rawLine) && !taxIncludedKw.test(rawLine);
+      if (isTaxLine) {
+        if (taxAmount === null || lm.value < taxAmount) {
+          taxAmount = lm.value;
+        }
+        score -= 6;
+      } else if (taxIncludedKw.test(rawLine)) {
+        score += 13;
+        label = '請求・総計（税込）';
+        hasTaxIncludedTotal = true;
+      } else if (subtotalKw.test(rawLine)) {
+        score += 7;
+        label = '合計（税抜候補）';
+        if (
+          /合\s*計|小\s*計|税抜|課税対象計|対象計/.test(rawLine) &&
+          (preTaxSubtotal === null || lm.value > preTaxSubtotal)
+        ) {
+          preTaxSubtotal = lm.value;
+        }
+      } else if (penaltyKw.test(rawLine)) {
+        score -= 7;
+      }
+
+      if (score <= 0) continue;
+      const existing = scored.get(lm.value);
+      if (!existing || existing.score < score) {
+        scored.set(lm.value, { amount: lm.value, label, score });
+      }
+    }
+  }
+
+  // Fallback: compute 10% tax-included total from 合計/税抜金額 when green 総計 box is dropped by OCR
+  if (
+    !hasTaxIncludedTotal &&
+    preTaxSubtotal !== null &&
+    !/内消費|うち消費|税込/.test(normalizedText) &&
+    /消費税|課税対象|対象計|税抜|整備明細|備明細/.test(normalizedText)
+  ) {
+    const taxIncluded =
+      taxAmount !== null &&
+      Math.abs(taxAmount - preTaxSubtotal * 0.1) <= Math.max(50, preTaxSubtotal * 0.03)
+        ? preTaxSubtotal + taxAmount
+        : Math.floor(preTaxSubtotal * 1.1);
+    const existing = scored.get(taxIncluded);
+    if (!existing || existing.score < 12) {
+      scored.set(taxIncluded, {
+        amount: taxIncluded,
+        label: '総計（税込10%算出）',
+        score: 12,
+      });
+    }
+  }
+
+  const candidates = Array.from(scored.values())
+    .sort((a, b) => b.score - a.score || b.amount - a.amount)
+    .slice(0, 6);
+  const top = candidates[0] ?? null;
+
+  const item: BatchDetectedItem = {
+    recordType: 'expense',
+    categoryId,
+    owner: 'shared',
+    expenseTitle: title,
+    transactionDate,
+    label: title,
+    amount: top ? top.amount : 0,
+    confidence: top && top.score >= 10 ? 'high' : top ? 'medium' : 'low',
+    note: '請求書・明細書より読取',
+  };
+
+  return {
+    item,
+    candidates,
+    categoryId,
+    title,
+    transactionDate,
+  };
+}
+
 export function parseOcrTextToBankData(
   rawText: string,
   accounts: Account[],
@@ -1721,6 +2032,27 @@ export function parseOcrTextToBankData(
           : `${utility.item.label}（金額を手入力してください）`,
       };
     }
+  }
+
+  // 1.7 Check general expense invoices / automotive repair statements / receipts BEFORE multi-entry bank detection
+  // Invoices often list multiple transfer-destination banks (e.g. 第四北越銀行 / 農協), which would otherwise look like a bank list.
+  const expense = parseExpenseDocumentOcrText(normalized, referenceDate);
+  if (expense) {
+    return {
+      engine: 'ocr',
+      recordType: 'expense',
+      detectedPreset: 'other',
+      suggestedAccountId: '',
+      amount: expense.item.amount > 0 ? expense.item.amount : null,
+      candidates: expense.candidates,
+      batchItems: [expense.item],
+      confidence: expense.item.confidence,
+      rawText,
+      summary:
+        expense.item.amount > 0
+          ? `${expense.title} / ¥${expense.item.amount.toLocaleString('ja-JP')} を検出`
+          : `${expense.title}（金額を手入力してください）`,
+    };
   }
 
   // 2. Check multi-entry lists (Moneytree account list / SBI portfolio)

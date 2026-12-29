@@ -575,3 +575,50 @@ describe('JA 購買取引明細書 (LPガス) OCR parser', () => {
   });
 });
 
+describe('expense invoice and repair statement OCR parser', () => {
+  it('parses automotive monthly invoice, picks rightmost 今回ご請求額, parses bare Reiwa date, and ignores transfer bank guide', () => {
+    const raw = [
+      '12月分請求書',
+      'サンプル自動車整備工場',
+      '8年12月15日発行',
+      'お振込みは 第四北越銀行 サンプル支店 普通 1234567 へ',
+      'サンプル農協 サンプル出張所 9876543',
+      '前回ご請求額 ご入金額 調整 今回お買上額 今回ご請求額',
+      '31,000 31,000 0 18,480 18,480',
+      '繰越残高 49,480',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-28'));
+    expect(res.recordType).toBe('expense');
+    expect(res.amount).toBe(18480);
+    expect(res.suggestedAccountId).toBe('');
+    expect(res.batchItems?.[0]).toMatchObject({
+      recordType: 'expense',
+      categoryId: 'transport',
+      amount: 18480,
+      transactionDate: '2026-12-15',
+    });
+  });
+
+  it('repairs dot-matrix subtotal and computes 10% tax-included total when 総計 box is dropped', () => {
+    const raw = [
+      '整備明細書',
+      'サンプル自動車整備工場',
+      '一般整備 12345 4,000',
+      '合計 16.8TQ',
+      '課税対象計 (10%)',
+    ].join('\n');
+
+    const res = parseOcrTextToBankData(raw, accounts, 'husband', new Date('2026-12-28'));
+    expect(res.recordType).toBe('expense');
+    expect(res.amount).toBe(18557);
+    expect(res.suggestedAccountId).toBe('');
+    expect(res.batchItems?.[0]).toMatchObject({
+      recordType: 'expense',
+      categoryId: 'transport',
+      amount: 18557,
+    });
+  });
+});
+
+

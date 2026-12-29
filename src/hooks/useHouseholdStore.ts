@@ -49,7 +49,7 @@ function makeId(prefix: string): string {
 }
 
 export interface BatchScreenshotInputItem {
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill' | 'expense';
   accountId?: string;
   investmentId?: string;
   newInvestmentName?: string;
@@ -60,6 +60,10 @@ export interface BatchScreenshotInputItem {
   usageValue?: number;
   usageUnit?: 'kWh' | 'm3';
   utilityStatus?: 'scheduled' | 'paid';
+  categoryId?: CategoryId;
+  owner?: Owner;
+  expenseTitle?: string;
+  transactionDate?: string;
   amount: number;
   source: InputSource;
   dueDate?: string;
@@ -589,7 +593,20 @@ export function useHouseholdStore() {
 
         for (const item of items) {
           const cleanAmount = Math.max(0, Math.round(item.amount));
-          if (item.recordType === 'utility_bill') {
+          if (item.recordType === 'expense') {
+            nextTransactions.push({
+              id: makeId('tx'),
+              type: 'expense',
+              title: item.expenseTitle?.trim() || '支出',
+              amount: cleanAmount,
+              date: item.transactionDate || getTodayISO(),
+              categoryId: item.categoryId ?? 'other_expense',
+              owner: item.owner ?? 'shared',
+              accountId: item.accountId || undefined,
+              createdBy: recordedBy,
+              updatedAt: nowIso,
+            });
+          } else if (item.recordType === 'utility_bill') {
             const kind = item.utilityKind ?? 'electricity';
             const coveredMonths: 1 | 2 =
               item.coveredMonths === 2 || kind === 'water' ? 2 : 1;

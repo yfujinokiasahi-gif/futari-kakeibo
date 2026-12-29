@@ -258,17 +258,18 @@ ${investmentListText || '（未登録）'}
    - 光熱費（電気/ガス/水道）: recordType="utility_bill", utilityKind=("electricity"|"gas"|"water"), providerName, billingMonth="YYYY-MM", coveredMonths=(水道や2ヶ月請求は 2、それ以外は 1), usageValue(数値), usageUnit=("kWh"|"m3"), utilityStatus=("paid"|"scheduled"), dueDate="YYYY-MM-DD|null", accountId(振込票/現金なら null、引落口座/カードが明記されていれば該当ID)
    - 「過去のご使用実績」のような横並びの12ヶ月表（1月〜6月・7月〜12月、ご使用量 kWh、ご請求金額 円）がある場合は、必ず12ヶ月すべてを batchItems 配列に utility_bill として展開してください（年が書かれていない場合は直近12ヶ月の年月を推定）。
    - JA「購買取引明細書」（LPガス等）の場合は、当月請求額合計 / お買上げ合計を amount にしてください（前月請求額合計・入金額・基本料金・うち消費税等は主金額にしない）。「8年10月31日」のような元号省略日付は令和8年（2026-10-31）として解釈し、m3表記がない場合は「今回指針 − 前回指針」を usageValue（m3）に算出してください。
+   - 一般の請求書・自動車整備明細書・領収書・レシート（expense）の場合は、batchItems 配列に 1 件入れ、recordType="expense", categoryId=("food"|"daily"|"housing"|"utilities"|"telecom"|"transport"|"insurance"|"entertainment"|"savings"|"other_expense"), expenseTitle(店名・会社名や品目), transactionDate("YYYY-MM-DD"), 税込金額（総計 / 今回ご請求額）を amount に返してください。前回ご請求額・ご入金額・繰越残高・税抜金額は主金額にせず、振込先銀行口座が記載されていても accountId は null にしてください。
 5. 単一の光熱費検針票/Web明細でも、必ず batchItems 配列に 1 件の utility_bill オブジェクトを入れてください。
 
 JSON出力形式:
 {
-  "recordType": "bank_balance" | "card_bill" | "utility_bill",
+  "recordType": "bank_balance" | "card_bill" | "utility_bill" | "expense",
   "detectedPreset": "olive_bank" | "olive_card" | "daishi" | "sbi" | "yucho" | "dcard" | "other",
   "suggestedAccountId": "string",
   "amount": number | null,
   "candidates": [{ "amount": number, "label": "string", "score": number }],
   "batchItems": [{
-    "recordType": "bank_balance" | "card_bill" | "investment_value" | "utility_bill",
+    "recordType": "bank_balance" | "card_bill" | "investment_value" | "utility_bill" | "expense",
     "accountId": "string | null",
     "investmentId": "string | null",
     "utilityKind": "electricity" | "gas" | "water" | null,
@@ -276,6 +277,9 @@ JSON出力形式:
     "coveredMonths": 1 | 2 | null,
     "usageValue": number | null,
     "usageUnit": "kWh" | "m3" | null,
+    "categoryId": "food" | "daily" | "housing" | "utilities" | "telecom" | "transport" | "insurance" | "entertainment" | "savings" | "other_expense" | null,
+    "expenseTitle": "string | null",
+    "transactionDate": "YYYY-MM-DD | null",
     "label": "string",
     "amount": number,
     "dueDate": "YYYY-MM-DD | null",
@@ -328,16 +332,18 @@ JSON出力形式:
   const parsed = JSON.parse(rawJson);
 
   const topRecordType: ScreenshotAnalysisResult['recordType'] =
-    parsed.recordType === 'utility_bill'
-      ? 'utility_bill'
-      : parsed.recordType === 'card_bill'
-        ? 'card_bill'
-        : 'bank_balance';
+    parsed.recordType === 'expense'
+      ? 'expense'
+      : parsed.recordType === 'utility_bill'
+        ? 'utility_bill'
+        : parsed.recordType === 'card_bill'
+          ? 'card_bill'
+          : 'bank_balance';
   const detectedPreset: BankPresetKey = parsed.detectedPreset ?? 'other';
   const suggestedAccountId =
     accounts.some((a) => a.id === parsed.suggestedAccountId)
       ? parsed.suggestedAccountId
-      : topRecordType === 'utility_bill'
+      : topRecordType === 'utility_bill' || topRecordType === 'expense'
         ? ''
         : matchAccountIdFromPreset(detectedPreset, accounts, activeOwner);
 
@@ -348,7 +354,8 @@ JSON出力形式:
           recordType:
             x.recordType === 'card_bill' ||
             x.recordType === 'investment_value' ||
-            x.recordType === 'utility_bill'
+            x.recordType === 'utility_bill' ||
+            x.recordType === 'expense'
               ? x.recordType
               : 'bank_balance',
           accountId: x.accountId ?? undefined,
@@ -366,6 +373,10 @@ JSON出力形式:
                 : x.utilityKind
                   ? 'm3'
                   : undefined,
+          categoryId: x.categoryId ?? undefined,
+          owner: x.owner ?? undefined,
+          expenseTitle: x.expenseTitle ?? undefined,
+          transactionDate: x.transactionDate ?? undefined,
           label: x.label || '',
           amount: typeof x.amount === 'number' ? Math.round(x.amount) : 0,
           dueDate: x.dueDate ?? undefined,
@@ -620,7 +631,8 @@ export type SamplePresetId =
   | 'tohoku_electric'
   | 'tohoku_jisseki_12m'
   | 'gas_slip'
-  | 'water_slip';
+  | 'water_slip'
+  | 'car_repair_bill';
 
 interface SamplePresetSpec {
   id: SamplePresetId;
@@ -778,6 +790,20 @@ const SAMPLE_SPECS: Record<SamplePresetId, SamplePresetSpec> = {
     label: '今回ご請求予定額',
     amountText: '7,800円',
     extraLines: ['11月〜12月分（2ヶ月分）', 'ご使用水量 36 m3', '納期限：2026年12月28日'],
+  },
+  car_repair_bill: {
+    id: 'car_repair_bill',
+    fileName: 'sample-car-repair-bill.png',
+    headerBg: '#465B70',
+    brandTitle: '整備明細書（サンプル）',
+    subTitle: 'サンプル自動車整備工場',
+    label: '総計（税込）',
+    amountText: '18,480円',
+    extraLines: [
+      '合計 16,800円',
+      '消費税(10%) 1,680円',
+      '発行日 8年12月15日',
+    ],
   },
 };
 

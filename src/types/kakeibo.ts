@@ -228,7 +228,7 @@ export interface MonthlySummary {
 }
 
 export interface BatchDetectedItem {
-  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'investment_value' | 'utility_bill' | 'expense';
   accountId?: string;
   investmentId?: string;
   utilityKind?: UtilityKind;
@@ -237,6 +237,10 @@ export interface BatchDetectedItem {
   usageValue?: number;
   usageUnit?: 'kWh' | 'm3';
   utilityStatus?: 'scheduled' | 'paid';
+  categoryId?: CategoryId;
+  owner?: Owner;
+  expenseTitle?: string;
+  transactionDate?: string;
   label: string;
   amount: number;
   dueDate?: string;
@@ -247,7 +251,7 @@ export interface BatchDetectedItem {
 
 export interface ScreenshotAnalysisResult {
   engine: 'gemini' | 'ocr' | 'manual';
-  recordType: 'bank_balance' | 'card_bill' | 'utility_bill';
+  recordType: 'bank_balance' | 'card_bill' | 'utility_bill' | 'expense';
   detectedPreset: BankPresetKey;
   suggestedAccountId: string;
   amount: number | null;
